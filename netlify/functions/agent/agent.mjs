@@ -2,19 +2,28 @@
 // A chave fica SÓ na variável de ambiente ANTHROPIC_API_KEY do Netlify.
 // Ela nunca vai para o navegador nem para o GitHub.
 
-import { interviewPrompt, INTERVIEW_TOOLS, CV_PROMPT, CV_TOOL, LANGUAGES } from "./prompts.mjs";
+import {
+  interviewPrompt, INTERVIEW_TOOLS, CBO_TOOLS,
+  CV_PROMPT, CV_TOOL, LINKEDIN_PROMPT, LINKEDIN_TOOL, LANGUAGES,
+} from "./prompts.mjs";
+import { cboAvailable, searchOccupations, occupationProfile } from "./cbo-search.mjs";
 
 const MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-5-5";
 const API_URL = "https://api.anthropic.com/v1/messages";
 
-// Limites para proteger os créditos (Anthropic e Netlify).
-export const MAX_MESSAGES = 60;          // mensagens por conversa
+// Limites para proteger os créditos e o tempo de resposta.
+export const MAX_MESSAGES = 80;          // mensagens por conversa
 const MAX_USER_CHARS = 4000;
 const MAX_ASSISTANT_CHARS = 8000;
-const MAX_PROFILE_CHARS = 12000;
-const MAX_TOKENS = { interview: 1500, cv: 4000 };
+const MAX_PROFILE_CHARS = 20000;
+const MAX_STEPS = 4;                     // chamadas à IA por resposta
+const TIME_BUDGET_MS = 6500;             // depois disso, a IA só escreve a resposta
+const MAX_TOKENS = { interview: 1500, cv: 4000, linkedin: 3500 };
 
-const PROFILE_KEYS = ["name", "city", "contact", "experience", "education", "languages", "skills", "availability"];
+const PROFILE_KEYS = [
+  "full_name", "city", "state", "phone", "email", "target_roles", "experience", "education", "courses",
+  "languages", "technical_skills", "behavioral_skills", "driving_licence", "availability", "relocation",
+];
 
 const json = (status, body) =>
   new Response(JSON.stringify(body), {
@@ -43,14 +52,14 @@ export function cleanMessages(messages) {
 export function cleanProfile(p) {
   const out = {};
   if (!p || typeof p !== "object") return out;
-  for (const k of PROFILE_KEYS) if (p[k] !== undefined) out[k] = p[k];
+  for (const k of PROFILE_KEYS) if (p[k] !== undefined && p[k] !== null) out[k] = p[k];
   return out;
 }
 
 export function validate(body) {
   if (!body || typeof body !== "object") return "invalid body";
   const { mode, lang } = body;
-  if (mode !== "interview" && mode !== "cv") return "invalid mode";
+  if (!["interview", "cv", "linkedin"].includes(mode)) return "invalid mode";
   if (!Object.hasOwn(LANGUAGES, lang)) return "invalid language";
   if (JSON.stringify(body.profile || {}).length > MAX_PROFILE_CHARS) return "profile too large";
 
@@ -66,28 +75,15 @@ export function validate(body) {
   return null;
 }
 
-// ---------- ferramentas do agente ----------
-
-export function applyTools(content, profile) {
-  let next = { ...profile };
-  let confirm = null;
-  const results = [];
-  for (const block of content) {
-    if (block.type !== "tool_use") continue;
-    if (block.name === "update_profile") {
-      next = { ...next, ...cleanProfile(block.input) };
-      results.push({ type: "tool_result", tool_use_id: block.id, content: "Saved." });
-    } else if (block.name === "request_confirmation") {
-      confirm = { summary_user_language: String(block.input?.summary_user_language || "") };
-      results.push({ type: "tool_result", tool_use_id: block.id, content: "The summary is now shown to the person with buttons to confirm or correct." });
-    } else {
-      results.push({ type: "tool_result", tool_use_id: block.id, content: "Unknown tool.", is_error: true });
-    }
-  }
-  return { profile: next, confirm, results };
-}
+// ---------- chamadas à IA ----------
 
 const textOf = (content) => content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+
+// Só os campos que a API aceita de volta.
+const sanitize = (content) =>
+  (content || [])
+    .map((b) => (b.type === "text" ? { type: "text", text: b.text } : b.type === "tool_use" ? { type: "tool_use", id: b.id, name: b.name, input: b.input || {} } : null))
+    .filter(Boolean);
 
 async function callClaude(key, payload) {
   const res = await fetch(API_URL, {
@@ -105,77 +101,243 @@ async function callClaude(key, payload) {
   return res.json();
 }
 
-// Um turno da entrevista: o agente pode usar ferramentas e, se não tiver
-// escrito nada para a pessoa, recebe o resultado e escreve a mensagem.
-export async function interviewTurn(key, body) {
+// ---------- ferramentas do agente ----------
+
+export function runTools(content, profile) {
+  let next = { ...profile };
+  let confirm = null;
+  const results = [];
+  const used = [];
+  for (const block of content) {
+    if (block.type !== "tool_use") continue;
+    used.push(block.name);
+    let out;
+    if (block.name === "update_profile") {
+      next = { ...next, ...cleanProfile(block.input) };
+      out = "Saved.";
+    } else if (block.name === "request_confirmation") {
+      confirm = { summary_user_language: String(block.input?.summary_user_language || "") };
+      out = "The summary is now shown to the person with buttons to confirm or correct. Ask them to check it.";
+    } else if (block.name === "search_occupations") {
+      const found = searchOccupations(block.input?.query || "");
+      out = found.length ? JSON.stringify(found) : "No occupation found. Try other Portuguese words.";
+    } else if (block.name === "get_occupation_profile") {
+      const prof = occupationProfile(block.input?.code || "");
+      out = prof ? JSON.stringify(prof) : "Code not found.";
+    } else {
+      results.push({ type: "tool_result", tool_use_id: block.id, content: "Unknown tool.", is_error: true });
+      continue;
+    }
+    results.push({ type: "tool_result", tool_use_id: block.id, content: out });
+  }
+  return { profile: next, confirm, results, used };
+}
+
+// Um turno da entrevista: o agente pode usar várias ferramentas (consultar a CBO,
+// salvar o perfil, pedir confirmação) antes de escrever a mensagem para a pessoa.
+export async function interviewTurn(key, body, now = () => Date.now()) {
   const messages = cleanMessages(body.messages);
   if (!messages.length) messages.push({ role: "user", content: body.messages[body.messages.length - 1].content.trim() });
   let profile = cleanProfile(body.profile);
+  const tools = cboAvailable ? [...INTERVIEW_TOOLS, ...CBO_TOOLS] : INTERVIEW_TOOLS;
+  const t0 = now();
 
-  const first = await callClaude(key, {
-    model: MODEL,
-    max_tokens: MAX_TOKENS.interview,
-    system: interviewPrompt(body.lang, profile),
-    tools: INTERVIEW_TOOLS,
-    messages,
-  });
-  const content = first.content || [];
-  const applied = applyTools(content, profile);
-  profile = applied.profile;
-  let reply = textOf(content);
+  let convo = [...messages];
+  let reply = "";
+  let confirm = null;
+  const toolsUsed = [];
 
-  if (!reply && applied.results.length) {
-    // Reenvia só os campos que a API aceita (a resposta pode trazer campos extras).
-    const echoed = content
-      .map((b) => (b.type === "text" ? { type: "text", text: b.text } : b.type === "tool_use" ? { type: "tool_use", id: b.id, name: b.name, input: b.input || {} } : null))
-      .filter(Boolean);
+  for (let step = 0; step < MAX_STEPS; step++) {
+    const finalStep = step === MAX_STEPS - 1 || now() - t0 > TIME_BUDGET_MS;
+    let res;
     try {
-      const second = await callClaude(key, {
+      res = await callClaude(key, {
         model: MODEL,
-        max_tokens: 600,
-        system: interviewPrompt(body.lang, profile),
-        tools: INTERVIEW_TOOLS,
-        tool_choice: { type: "none" },
-        messages: [...messages, { role: "assistant", content: echoed }, { role: "user", content: applied.results }],
+        max_tokens: MAX_TOKENS.interview,
+        system: interviewPrompt(body.lang, profile, { cbo: cboAvailable }),
+        tools,
+        ...(finalStep ? { tool_choice: { type: "none" } } : {}),
+        messages: convo,
       });
-      reply = textOf(second.content || []);
-    } catch {
-      // Reserva: pede só a próxima mensagem, sem ferramentas, com o perfil já salvo.
-      const note = applied.confirm
-        ? "(The summary is now shown to the person. Ask them to check it and confirm or correct.)"
-        : "(Your notes were saved. Now write your next short message to the person.)";
-      const last = messages[messages.length - 1];
-      const plain = await callClaude(key, {
-        model: MODEL,
-        max_tokens: 600,
-        system: interviewPrompt(body.lang, profile),
-        messages: [...messages.slice(0, -1), { role: "user", content: last.content + "\n\n" + note }],
-      });
-      reply = textOf(plain.content || []);
+    } catch (e) {
+      if (step === 0) throw e;
+      break; // usa o que já tiver; a reserva abaixo garante uma mensagem
     }
+    const content = sanitize(res.content);
+    const text = textOf(content);
+    if (text) reply = text; // fica a mensagem mais recente
+    const uses = content.filter((b) => b.type === "tool_use");
+    if (!uses.length) break;
+
+    const ran = runTools(content, profile);
+    profile = ran.profile;
+    if (ran.confirm) confirm = ran.confirm;
+    toolsUsed.push(...ran.used);
+
+    const lookedUp = ran.used.some((n) => n === "search_occupations" || n === "get_occupation_profile");
+    if (text && !lookedUp) break; // já salvou e já escreveu: pronto
+    convo = [...convo, { role: "assistant", content }, { role: "user", content: ran.results }];
   }
 
+  if (!reply) {
+    // Reserva: pede só a próxima mensagem, sem ferramentas, com o perfil já salvo.
+    const note = confirm
+      ? "(The summary is now shown to the person. Ask them to check it and confirm or correct.)"
+      : "(Your notes were saved. Now write your next short message to the person.)";
+    const last = messages[messages.length - 1];
+    const plain = await callClaude(key, {
+      model: MODEL,
+      max_tokens: 600,
+      system: interviewPrompt(body.lang, profile, { cbo: false }),
+      messages: [...messages.slice(0, -1), { role: "user", content: last.content + "\n\n" + note }],
+    });
+    reply = textOf(sanitize(plain.content));
+  }
+
+  return { reply, profile, confirm, tools_used: toolsUsed };
+}
+
+// ---------- montagem fiel do currículo ----------
+// A IA escreve só os textos. Nomes de empresas, escolas, lugares e datas vêm do
+// perfil confirmado pela pessoa: assim a IA não consegue inventar um nome.
+
+const STATUS = {
+  pt: { concluido: "Concluído", em_andamento: "Em andamento", incompleto: "Incompleto" },
+  en: { concluido: "Completed", em_andamento: "In progress", incompleto: "Incomplete" },
+};
+const PRESENT = { pt: "atual", en: "present" };
+const SELF = { pt: "Autônomo(a)", en: "Self-employed" };
+
+const period = (start, end, lang) => {
+  const e = /^(atual|atualmente|hoje|presente|current|present)$/i.test(String(end || "").trim()) ? PRESENT[lang] : end;
+  return [start, e].filter(Boolean).join(" – ");
+};
+const employerOf = (x, lang) => (x?.self_employed && !x?.employer_latin && !x?.employer_original ? SELF[lang] : x?.employer_latin || x?.employer_original || "");
+const institutionOf = (x) => x?.institution_latin || x?.institution_original || "";
+
+export function assembleCv(ai, profile) {
+  const p = cleanProfile(profile);
+  const header = {
+    name: p.full_name || "",
+    location: [p.city, p.state].filter(Boolean).join(" – "),
+    phone: p.phone || "",
+    email: p.email || "",
+  };
+  const side = (lang) => {
+    const s = ai?.[lang] || {};
+    const used = new Set();
+    const experience = (s.experience || [])
+      .filter((x) => Number.isInteger(x.ref) && p.experience?.[x.ref] && !used.has(x.ref) && used.add(x.ref))
+      .map((x) => {
+        const src = p.experience[x.ref];
+        return {
+          title: x.title || src.role || "",
+          company: employerOf(src, lang),
+          location: [src.city, lang === "pt" ? src.country : x.country || src.country].filter(Boolean).join(", "),
+          period: period(src.start, src.end, lang),
+          bullets: (x.bullets || []).filter(Boolean),
+        };
+      });
+    const usedE = new Set();
+    const education = (s.education || [])
+      .filter((x) => Number.isInteger(x.ref) && p.education?.[x.ref] && !usedE.has(x.ref) && usedE.add(x.ref))
+      .map((x) => {
+        const src = p.education[x.ref];
+        return {
+          degree: x.degree || "",
+          course: x.course || src.course || "",
+          institution: institutionOf(src),
+          status: STATUS[lang][src.status] || x.status || "",
+          year: src.year || "",
+        };
+      });
+    const courses = (s.courses || [])
+      .filter((x) => Number.isInteger(x.ref) && p.courses?.[x.ref])
+      .map((x) => {
+        const src = p.courses[x.ref];
+        return { name: x.name || src.name || "", institution: src.institution || "", year: src.year || "", hours: src.hours || "" };
+      });
+    return {
+      ...header,
+      headline: s.headline || "",
+      objective: s.objective || "",
+      presentation: s.presentation || "",
+      experience,
+      education,
+      courses,
+      languages: (s.languages || []).filter((x) => x && x.language),
+      technical_skills: (s.technical_skills || []).filter(Boolean),
+      behavioral_skills: (s.behavioral_skills || []).filter(Boolean),
+      licence: s.licence || "",
+      availability: s.availability || "",
+    };
+  };
+  return { pt: side("pt"), en: side("en") };
+}
+
+export function assembleLinkedin(ai, profile) {
+  const p = cleanProfile(profile);
+  const usedX = new Set();
+  const experiences = (ai?.experiences || [])
+    .filter((x) => Number.isInteger(x.ref) && p.experience?.[x.ref] && !usedX.has(x.ref) && usedX.add(x.ref))
+    .map((x) => {
+      const src = p.experience[x.ref];
+      return {
+        title: x.title || src.role || "",
+        employment_type: x.employment_type || (src.self_employed ? "Autônomo" : ""),
+        company: employerOf(src, "pt"),
+        location: [src.city, src.country].filter(Boolean).join(", "),
+        start: src.start || "",
+        end: /^(atual|present)/i.test(String(src.end || "")) ? "" : src.end || "",
+        current: /^(atual|present)/i.test(String(src.end || "")),
+        description: x.description || "",
+      };
+    });
+  const usedE = new Set();
+  const education = (ai?.education || [])
+    .filter((x) => Number.isInteger(x.ref) && p.education?.[x.ref] && !usedE.has(x.ref) && usedE.add(x.ref))
+    .map((x) => {
+      const src = p.education[x.ref];
+      return { school: institutionOf(src), degree: x.degree || "", field: x.field || src.course || "", end: src.year || "" };
+    });
   return {
-    reply,
-    profile,
-    confirm: applied.confirm,
-    truncated: first.stop_reason === "max_tokens",
-    tools_used: content.filter((b) => b.type === "tool_use").map((b) => b.name),
+    name: p.full_name || "",
+    location: [p.city, p.state, "Brasil"].filter(Boolean).join(", "),
+    headline_pt: ai?.headline_pt || "",
+    headline_en: ai?.headline_en || "",
+    about_pt: ai?.about_pt || "",
+    about_en: ai?.about_en || "",
+    experiences,
+    education,
+    skills: (ai?.skills || []).filter(Boolean).slice(0, 10),
+    languages: (ai?.languages || []).filter((x) => x && x.language),
+    open_to_work_titles: (ai?.open_to_work_titles || []).filter(Boolean).slice(0, 5),
   };
 }
 
-export async function cvTurn(key, body) {
+async function forcedTool(key, system, tool, profile, maxTokens) {
   const data = await callClaude(key, {
     model: MODEL,
-    max_tokens: MAX_TOKENS.cv,
-    system: CV_PROMPT,
-    tools: [CV_TOOL],
-    tool_choice: { type: "tool", name: "write_cv" },
-    messages: [{ role: "user", content: "Confirmed profile:\n" + JSON.stringify(cleanProfile(body.profile)) }],
+    max_tokens: maxTokens,
+    system,
+    tools: [tool],
+    tool_choice: { type: "tool", name: tool.name },
+    messages: [{ role: "user", content: "Confirmed profile (JSON):\n" + JSON.stringify(cleanProfile(profile)) }],
   });
-  const call = (data.content || []).find((b) => b.type === "tool_use" && b.name === "write_cv");
-  if (!call || !call.input?.pt || !call.input?.en) throw Object.assign(new Error("cv format error"), { status: 0 });
-  return { cv: call.input };
+  const call = (data.content || []).find((b) => b.type === "tool_use" && b.name === tool.name);
+  if (!call) throw Object.assign(new Error("format error"), { status: 0 });
+  return call.input;
+}
+
+export async function cvTurn(key, body) {
+  const ai = await forcedTool(key, CV_PROMPT, CV_TOOL, body.profile, MAX_TOKENS.cv);
+  if (!ai?.pt || !ai?.en) throw Object.assign(new Error("cv format error"), { status: 0 });
+  return { cv: assembleCv(ai, body.profile) };
+}
+
+export async function linkedinTurn(key, body) {
+  const ai = await forcedTool(key, LINKEDIN_PROMPT, LINKEDIN_TOOL, body.profile, MAX_TOKENS.linkedin);
+  return { linkedin: assembleLinkedin(ai, body.profile) };
 }
 
 export default async (req) => {
@@ -198,8 +360,8 @@ export default async (req) => {
   }
 
   try {
-    const out = body.mode === "interview" ? await interviewTurn(key, body) : await cvTurn(key, body);
-    return json(200, out);
+    const run = { interview: interviewTurn, cv: cvTurn, linkedin: linkedinTurn }[body.mode];
+    return json(200, await run(key, body));
   } catch (e) {
     return json(502, { error: e.message || "ai error", status: e.status });
   }
