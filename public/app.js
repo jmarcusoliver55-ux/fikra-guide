@@ -108,6 +108,18 @@
 
   // ---------- fala (texto para voz) ----------
   const canSpeak = "speechSynthesis" in window;
+  // iPhone/iPad (Safari e Chrome usam o mesmo motor): voz e microfone só começam
+  // a partir de um toque da pessoa.
+  const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const keep = []; // o Chrome descarta falas sem referência e o "fim" nunca chega
+  function unlockSpeech() {
+    if (!canSpeak || unlockSpeech.done) return;
+    unlockSpeech.done = true;
+    const u = new SpeechSynthesisUtterance(" ");
+    u.volume = 0;
+    keep.push(u);
+    speechSynthesis.speak(u);
+  }
 
   // Prefere vozes mais naturais (Natural/Online/Neural/Google) no idioma certo.
   function pickVoice() {
@@ -166,7 +178,8 @@
     if (!canSpeak || !said) { finish(); return; }
     const list = chunks(said);
     let i = 0, useVoice = true, retried = false;
-    speechSynthesis.cancel();
+    const wasSpeaking = speechSynthesis.speaking || speechSynthesis.pending;
+    if (wasSpeaking) speechSynthesis.cancel();
 
     const next = () => {
       if (done || run !== speechRun) return;
@@ -176,11 +189,12 @@
       if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = t.speech; }
       u.rate = state.lang === "ar" ? 0.95 : 1;
       let started = false, over = false;
-      const end = () => { if (over) return; over = true; clearTimeout(watch); i += 1; next(); };
+      const end = () => { if (over) return; over = true; clearTimeout(watch); clearInterval(poll); i += 1; next(); };
       const retry = () => {
         if (over) return;
         over = true;
         clearTimeout(watch);
+        clearInterval(poll);
         speechSynthesis.cancel();
         if (retried) { finish(); return; }
         retried = true;
@@ -191,10 +205,21 @@
       u.onend = () => (started ? end() : retry());
       u.onerror = (e) => { if (e && (e.error === "interrupted" || e.error === "canceled")) return; started ? end() : retry(); };
       const watch = setTimeout(() => { if (!started) retry(); }, 2500);
+      // Reserva: se o navegador parou de falar e não avisou, segue em frente.
+      let quiet = 0;
+      const poll = setInterval(() => {
+        if (!started) return;
+        quiet = speechSynthesis.speaking ? 0 : quiet + 1;
+        if (quiet >= 3) end();
+      }, 300);
+      keep.push(u);
+      if (keep.length > 20) keep.splice(0, keep.length - 20);
       speechSynthesis.resume();
       speechSynthesis.speak(u);
     };
-    setTimeout(next, 80); // o Chrome às vezes ignora uma fala dada logo depois de cancel()
+    // No iPhone a fala precisa sair já, dentro do toque. No Chrome, uma pausa curta
+    // depois de cancel() evita que a fala seja ignorada.
+    if (IOS || !wasSpeaking) next(); else setTimeout(next, 80);
   }
   const stopSpeaking = () => { speechRun++; if (canSpeak) speechSynthesis.cancel(); };
 
@@ -357,7 +382,7 @@
         }
         if (error && !["no-speech", "aborted"].includes(error)) { callState(MIC_ERRORS()[error] || t.micNoSpeech); return; }
         silentTries += 1;
-        if (silentTries < 8) callListen();
+        if (silentTries < 8 && !IOS) callListen();
         else callState(t.tapToTalk);
       },
     });
@@ -368,7 +393,8 @@
     if (!state.call) return;
     callState("🔊 " + t.speaking);
     $("sendNowBtn").disabled = true;
-    speak(text, callListen);
+    // No iPhone o microfone só abre com um toque: depois de falar, espera o "Falar".
+    speak(text, IOS ? () => { if (state.call) callState("👆 " + t.tapToTalk); } : callListen);
   }
 
   // ---------- conversa ----------
@@ -591,6 +617,7 @@
   }
 
   // ---------- eventos ----------
+  document.addEventListener("click", unlockSpeech, true); // libera a voz no primeiro toque
   $("langButtons").replaceChildren(...Object.entries(window.I18N).map(([code, s]) => {
     const b = el("button", { type: "button", lang: s.speech, dir: s.dir }, s.name);
     b.addEventListener("click", () => { applyLanguage(code); show("consent"); });
@@ -598,10 +625,10 @@
   }));
   if (canSpeak) { speechSynthesis.getVoices(); speechSynthesis.onvoiceschanged = () => speechSynthesis.getVoices(); }
 
-  $("consentListen").addEventListener("click", () => speak([t.consentTitle, ...t.consent, t.agree].join(". ")));
+  $("consentListen").addEventListener("click", () => speak([t.consentTitle + ".", ...t.consent, t.agree].join(" ")));
   $("agreeBox").addEventListener("change", (e) => ($("consentNext").disabled = !e.target.checked));
   $("consentNext").addEventListener("click", () => { stopSpeaking(); show("tips"); });
-  $("tipsListen").addEventListener("click", () => speak([t.tipsTitle, ...t.tips].join(". ")));
+  $("tipsListen").addEventListener("click", () => speak([t.tipsTitle + ".", ...t.tips].join(" ")));
   $("startBtn").addEventListener("click", () => {
     stopSpeaking();
     show("chat");
