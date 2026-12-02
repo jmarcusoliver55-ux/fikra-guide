@@ -176,31 +176,49 @@
     "not-allowed": t.micBlocked,
     "service-not-allowed": t.micBlocked,
     "network": t.micNetwork,
+    "hung": t.micHung,
   });
 
   // Abre o microfone. onEnd(texto, erro) é chamado UMA vez, quando termina.
   // Depois disso, qualquer resultado atrasado é ignorado (evita texto voltando).
   function listen({ continuous, onPreview, onEnd }) {
     const rec = new SR();
-    let results = [], error = null, closed = false, cancelled = false;
+    let results = [], error = null, closed = false, cancelled = false, heardSound = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(watch);
+      onEnd(cancelled ? "" : collect(results), cancelled ? null : error);
+    };
+    // Se o serviço de voz do navegador travar (não ouve nada e não termina),
+    // a página desiste sozinha em vez de ficar "gravando" para sempre.
+    let watch = null;
+    const arm = () => {
+      clearTimeout(watch);
+      watch = setTimeout(() => {
+        if (!heardSound && !results.length) error = "hung";
+        try { rec.abort(); } catch { /* já parado */ }
+        setTimeout(close, 400);
+      }, heardSound ? 20000 : 10000);
+    };
     rec.lang = t.speech;
     rec.interimResults = true;
     rec.continuous = continuous;
+    rec.onsoundstart = () => { heardSound = true; arm(); };
     rec.onresult = (e) => {
       if (closed) return;
       results = Array.from(e.results);
+      heardSound = true;
+      arm();
       onPreview && onPreview(collect(results));
     };
     rec.onerror = (e) => { error = e.error; };
-    rec.onend = () => {
-      if (closed) return;
-      closed = true;
-      onEnd(cancelled ? "" : collect(results), cancelled ? null : error);
-    };
-    try { rec.start(); } catch { closed = true; onEnd("", "start-failed"); }
+    rec.onend = close;
+    try { rec.start(); arm(); } catch { closed = true; onEnd("", "start-failed"); }
     return {
-      stop() { try { rec.stop(); } catch { /* já parado */ } },
-      cancel() { cancelled = true; try { rec.abort(); } catch { /* já parado */ } },
+      // parar e cancelar não dependem do navegador responder
+      stop() { try { rec.stop(); } catch { /* já parado */ } setTimeout(close, 1500); },
+      cancel() { cancelled = true; try { rec.abort(); } catch { /* já parado */ } close(); },
     };
   }
 
