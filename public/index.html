@@ -2,56 +2,68 @@
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b6b5d">
   <title>Fikra Guide · verified work profiles for migrants</title>
   <meta name="description" content="Fikra Guide: an AI agent that interviews migrants in their own language and drafts a CV in Portuguese and English, reviewed by a human.">
   <meta name="robots" content="noindex">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">Fikra Guide <span>verified work profiles for migrants</span></div>
-    <button id="deleteAll" class="link-btn" hidden></button>
-  </header>
+  <!-- 1. Idioma -->
+  <section id="screen-lang" class="screen page">
+    <div class="hero">
+      <div class="logo" aria-hidden="true">F</div>
+      <p class="brand">Fikra Guide</p>
+      <p class="tagline">verified work profiles for migrants</p>
+    </div>
+    <h1 id="chooseLang">Choose your language · Elige tu idioma · Escolha seu idioma · اختر لغتك</h1>
+    <div id="langButtons" class="lang-grid"></div>
+  </section>
 
-  <main>
-    <!-- 1. Idioma -->
-    <section id="screen-lang" class="screen">
-      <h1 id="chooseLang">Choose your language · Elige tu idioma · Escolha seu idioma</h1>
-      <div id="langButtons" class="lang-grid"></div>
-    </section>
+  <!-- 2. Consentimento -->
+  <section id="screen-consent" class="screen page" hidden>
+    <h1 id="consentTitle"></h1>
+    <ul id="consentList" class="consent"></ul>
+    <button type="button" id="consentListen" class="secondary"></button>
+    <label class="agree"><input type="checkbox" id="agreeBox"> <span id="agreeText"></span></label>
+    <button type="button" id="consentNext" class="primary" disabled></button>
+  </section>
 
-    <!-- 2. Consentimento -->
-    <section id="screen-consent" class="screen" hidden>
-      <h1 id="consentTitle"></h1>
-      <ul id="consentList" class="consent"></ul>
-      <button type="button" id="consentListen" class="secondary"></button>
-      <label class="agree"><input type="checkbox" id="agreeBox"> <span id="agreeText"></span></label>
-      <button id="startBtn" class="primary" disabled></button>
-    </section>
+  <!-- 3. Antes de começar -->
+  <section id="screen-tips" class="screen page" hidden>
+    <h1 id="tipsTitle"></h1>
+    <ol id="tipsList" class="tips"></ol>
+    <button type="button" id="tipsListen" class="secondary"></button>
+    <button type="button" id="startBtn" class="primary"></button>
+  </section>
 
-    <!-- 3. Conversa -->
-    <section id="screen-chat" class="screen" hidden>
-      <div class="chat-tools">
-        <button type="button" id="callBtn" class="secondary"></button>
+  <!-- 4. Conversa (estilo WhatsApp) -->
+  <section id="screen-chat" class="screen chat" hidden>
+    <header class="chat-head">
+      <div class="avatar" aria-hidden="true">F</div>
+      <div class="who">
+        <strong>Fikra Guide</strong>
+        <span id="presence" aria-live="polite"></span>
       </div>
-      <div id="callBar" class="callbar" hidden>
-        <button type="button" id="callStatus" class="callstatus" aria-live="polite"></button>
-        <button type="button" id="hangUpBtn" class="hangup"></button>
-      </div>
-      <div id="messages" class="messages" aria-live="polite"></div>
+      <button type="button" id="callBtn" class="icon-btn" aria-label="call">📞</button>
+      <button type="button" id="deleteAll" class="icon-btn" aria-label="delete">🗑</button>
+    </header>
 
-      <div id="confirmCard" class="confirm" hidden>
+    <div id="messages" class="messages" aria-live="polite"></div>
+
+    <div class="dock">
+      <div id="confirmCard" class="card" hidden>
         <h2 id="confirmTitle"></h2>
         <p id="confirmSummary"></p>
         <div class="row">
-          <button id="listenBtn" class="secondary"></button>
-          <button id="fixBtn" class="secondary"></button>
-          <button id="yesBtn" class="primary"></button>
+          <button type="button" id="listenBtn" class="secondary"></button>
+          <button type="button" id="fixBtn" class="secondary"></button>
+          <button type="button" id="yesBtn" class="primary"></button>
         </div>
       </div>
 
-      <div id="limitCard" class="confirm" hidden>
+      <div id="limitCard" class="card" hidden>
         <p id="limitText"></p>
         <div class="row">
           <button type="button" id="limitRestart" class="secondary"></button>
@@ -59,7 +71,8 @@
         </div>
       </div>
 
-      <button type="button" id="finishBtn" class="secondary finish" hidden></button>
+      <button type="button" id="finishBtn" class="finish" hidden></button>
+      <p id="status" class="status" role="status"></p>
 
       <div id="recBar" class="recbar" hidden>
         <span class="dot" aria-hidden="true"></span>
@@ -69,32 +82,52 @@
       </div>
 
       <form id="composer" class="composer">
-        <button type="button" id="micBtn" class="secondary" aria-label="mic"></button>
-        <textarea id="input" rows="2" maxlength="3500"></textarea>
-        <button type="submit" id="sendBtn" class="primary"></button>
+        <textarea id="input" rows="1" maxlength="3500"></textarea>
+        <button type="button" id="micBtn" class="round" aria-label="mic">🎤</button>
+        <button type="submit" id="sendBtn" class="round" aria-label="send" hidden>➤</button>
       </form>
-      <p id="status" class="status" role="status"></p>
-    </section>
+    </div>
 
-    <!-- 4. Currículo -->
-    <section id="screen-cv" class="screen" hidden>
-      <h1 id="cvTitle"></h1>
-      <div class="tabs" role="tablist">
-        <button id="tab-pt" class="tab active" data-cv="pt" role="tab"></button>
-        <button id="tab-en" class="tab" data-cv="en" role="tab"></button>
+    <!-- Chamada -->
+    <div id="callScreen" class="call" hidden>
+      <div class="call-top">
+        <div class="avatar big" aria-hidden="true">F</div>
+        <strong>Fikra Guide</strong>
+        <span id="callState" aria-live="polite"></span>
       </div>
-      <article id="cv-pt" class="cv" lang="pt-BR" dir="ltr"></article>
-      <article id="cv-en" class="cv" lang="en" dir="ltr" hidden></article>
-      <div class="row no-print">
-        <button id="printBtn" class="primary"></button>
+      <p id="callCaption" class="caption" aria-live="polite"></p>
+      <div class="call-actions">
+        <button type="button" id="talkBtn" class="call-btn talk"></button>
+        <button type="button" id="sendNowBtn" class="call-btn send"></button>
+        <button type="button" id="hangUpBtn" class="call-btn hang"></button>
       </div>
-      <div class="linkedin no-print">
-        <h2 id="linkedinTitle"></h2>
-        <textarea id="linkedinText" rows="6" readonly></textarea>
-        <button id="copyBtn" class="secondary"></button>
-      </div>
-    </section>
-  </main>
+    </div>
+  </section>
+
+  <!-- 5. Currículo -->
+  <section id="screen-cv" class="screen page wide" hidden>
+    <h1 id="cvTitle" class="no-print"></h1>
+    <div class="tabs no-print" role="tablist">
+      <button type="button" id="tab-pt" class="tab active" role="tab"></button>
+      <button type="button" id="tab-en" class="tab" role="tab"></button>
+    </div>
+    <article id="cv-pt" class="cv" lang="pt-BR" dir="ltr"></article>
+    <article id="cv-en" class="cv" lang="en" dir="ltr" hidden></article>
+    <div class="row no-print">
+      <button type="button" id="printBtn" class="secondary"></button>
+      <button type="button" id="liBtn" class="primary"></button>
+    </div>
+    <button type="button" id="deleteAll2" class="link-btn no-print"></button>
+  </section>
+
+  <!-- 6. LinkedIn passo a passo -->
+  <section id="screen-li" class="screen page wide" hidden>
+    <h1 id="liTitle"></h1>
+    <p id="liIntro"></p>
+    <p id="liStatus" class="status" role="status"></p>
+    <ol id="liSteps" class="steps"></ol>
+    <button type="button" id="liBack" class="secondary"></button>
+  </section>
 
   <script src="i18n.js"></script>
   <script src="app.js"></script>
