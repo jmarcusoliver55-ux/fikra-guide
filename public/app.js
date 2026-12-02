@@ -4,16 +4,16 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const API = "/api/agent";
-  const MAX_MESSAGES = 60;            // igual ao limite do servidor
+  const MAX_MESSAGES = 80;            // igual ao limite do servidor
   const WARN_AT = MAX_MESSAGES - 6;   // mostra as opções antes de chegar ao limite
+  const SILENCE_MS = 2500;            // pausa que encerra a fala na chamada
 
-  const state = { lang: null, messages: [], profile: {}, busy: false, cv: null, call: false };
+  const state = { lang: null, messages: [], profile: {}, busy: false, cv: null, li: null, call: false };
   let t = window.I18N.en;
 
   // ---------- telas ----------
   function show(screen) {
     for (const s of document.querySelectorAll(".screen")) s.hidden = s.id !== "screen-" + screen;
-    $("deleteAll").hidden = screen === "lang";
     window.scrollTo(0, 0);
   }
 
@@ -26,12 +26,20 @@
     set("consentTitle", t.consentTitle);
     $("consentList").replaceChildren(...t.consent.map((p) => el("li", {}, p)));
     set("agreeText", t.agree);
-    set("startBtn", t.start);
+    set("consentNext", t.next);
     set("consentListen", "🔊 " + t.listen);
+    set("tipsTitle", t.tipsTitle);
+    $("tipsList").replaceChildren(...t.tips.map((p) => el("li", {}, p)));
+    set("tipsListen", "🔊 " + t.listen);
+    set("startBtn", t.tipsStart);
+    set("presence", t.online);
     $("input").placeholder = t.placeholder;
-    set("sendBtn", t.send);
-    set("callBtn", "📞 " + t.call);
-    set("hangUpBtn", t.hangUp);
+    $("sendBtn").setAttribute("aria-label", t.send);
+    $("micBtn").setAttribute("aria-label", t.mic);
+    $("callBtn").setAttribute("aria-label", t.call);
+    $("callBtn").title = t.call;
+    $("deleteAll").setAttribute("aria-label", t.deleteAll);
+    $("deleteAll").title = t.deleteAll;
     set("recCancel", "✖ " + t.cancel);
     set("recSend", "➤ " + t.sendAudio);
     set("finishBtn", "✅ " + t.finish);
@@ -42,15 +50,18 @@
     set("limitText", t.limitTitle);
     set("limitFinish", "✅ " + t.finish);
     set("limitRestart", t.restart);
+    set("talkBtn", "🎤 " + t.talkNow);
+    set("sendNowBtn", "➤ " + t.sendNow);
+    set("hangUpBtn", "📵 " + t.hangUp);
     set("cvTitle", t.cvTitle);
-    set("printBtn", t.print);
-    set("linkedinTitle", t.linkedin);
-    set("copyBtn", t.copy);
-    set("deleteAll", t.deleteAll);
+    set("printBtn", "🖨 " + t.print);
+    set("liBtn", "in  " + t.toLinkedin);
+    set("deleteAll2", t.deleteAll);
     set("tab-pt", window.CV_LABELS.pt.tab);
     set("tab-en", window.CV_LABELS.en.tab);
-    $("micBtn").setAttribute("aria-label", t.mic);
-    renderMic();
+    set("liTitle", t.liTitle);
+    set("liIntro", t.liIntro);
+    set("liBack", t.back);
   }
 
   // ---------- utilidades ----------
@@ -61,11 +72,17 @@
     return node;
   }
   const setStatus = (msg) => ($("status").textContent = msg || "");
+  const now = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
   function setBusy(b) {
     state.busy = b;
     for (const id of ["sendBtn", "yesBtn", "finishBtn", "limitFinish", "micBtn"]) $(id).disabled = b;
-    $("input").disabled = b;
+    $("presence").textContent = b ? t.typing : t.online;
+    $("typing")?.remove();
+    if (b && !state.call) {
+      $("messages").append(el("div", { class: "msg assistant typing", id: "typing" }, t.typing));
+      scrollDown();
+    }
   }
 
   async function callAgent(payload) {
@@ -79,18 +96,45 @@
     return data;
   }
 
+  // Letras soletradas viram uma palavra: "U N I F A T E C" → "UNIFATEC".
+  // Junta 3+ maiúsculas seguidas, ou 4+ minúsculas (para não mexer em "e a o").
+  // Letras de caixa diferente não se juntam: "U N I F A T E C e no" → "UNIFATEC e no".
+  function joinSpelled(text) {
+    const L = "A-Za-zÀ-ÿ";
+    const re = new RegExp(
+      `(^|[^${L}])((?:[A-ZÀ-Þ][\\s.\\-]+){2,}[A-ZÀ-Þ]|(?:[a-zß-ÿ][\\s.\\-]+){3,}[a-zß-ÿ])(?=$|[^${L}])`, "g");
+    return (text || "").replace(re, (all, pre, seq) => pre + seq.replace(/[\s.\-]+/g, "").toUpperCase());
+  }
+
   // ---------- fala (texto para voz) ----------
   const canSpeak = "speechSynthesis" in window;
 
+  // Prefere vozes mais naturais (Natural/Online/Neural/Google) no idioma certo.
   function pickVoice() {
     if (!canSpeak) return null;
     const voices = speechSynthesis.getVoices();
     const wanted = [t.speech.toLowerCase(), t.speech.slice(0, 2).toLowerCase(), ...(t.voiceFallback ? [t.voiceFallback] : [])];
     for (const w of wanted) {
-      const v = voices.find((x) => x.lang.toLowerCase().replace("_", "-").startsWith(w));
-      if (v) return v;
+      const list = voices.filter((x) => x.lang.toLowerCase().replace("_", "-").startsWith(w));
+      if (!list.length) continue;
+      const score = (v) =>
+        (/natural|neural|online/i.test(v.name) ? 4 : 0) + (/google/i.test(v.name) ? 3 : 0) +
+        (/premium|enhanced/i.test(v.name) ? 2 : 0) + (v.localService === false ? 1 : 0);
+      return list.sort((a, b) => score(b) - score(a))[0];
     }
     return null;
+  }
+
+  // Ajusta o texto para a voz ler melhor.
+  function forSpeech(text) {
+    let s = (text || "").replace(/[\u{1F000}-\u{1FFFF}☀-➿️]/gu, "").replace(/[*_#«»"]/g, "");
+    s = s.replace(/\b(\d{4})\s*[-–]\s*(\d{4})\b/g, `$1 ${t.to} $2`);   // anos: 2019 a 2021
+    if (state.lang === "ar") {
+      s = s.replace(/\+/g, " زائد ")
+        .replace(/\.(?=\s|$)/g, "،")                                   // a voz lia o ponto final
+        .replace(/،\s*$/, "");
+    }
+    return s.trim();
   }
 
   // Fala o texto e chama onDone uma única vez quando termina (com reserva de tempo,
@@ -98,12 +142,14 @@
   function speak(text, onDone) {
     let done = false;
     const finish = () => { if (!done) { done = true; clearTimeout(timer); onDone && onDone(); } };
-    const timer = setTimeout(finish, 4000 + (text || "").length * 90);
-    if (!canSpeak || !text) { finish(); return; }
+    const said = forSpeech(text);
+    const timer = setTimeout(finish, 4000 + said.length * 90);
+    if (!canSpeak || !said) { finish(); return; }
     speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
+    const u = new SpeechSynthesisUtterance(said);
     const v = pickVoice();
     if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = t.speech; }
+    u.rate = state.lang === "ar" ? 0.95 : 1;
     u.onend = finish;
     u.onerror = finish;
     speechSynthesis.speak(u);
@@ -125,7 +171,7 @@
       else if (a.endsWith(b) || a.includes(b)) continue;
       else text = text + " " + s;
     }
-    return text.trim();
+    return joinSpelled(text.trim());
   }
 
   const MIC_ERRORS = () => ({
@@ -139,12 +185,12 @@
 
   // Abre o microfone. onEnd(texto, erro) é chamado UMA vez, quando termina.
   // Depois disso, qualquer resultado atrasado é ignorado (evita texto voltando).
-  function listen({ continuous, onPreview, onEnd }) {
+  function listen({ onPreview, onEnd }) {
     const rec = new SR();
     let results = [], error = null, closed = false, cancelled = false;
     rec.lang = t.speech;
     rec.interimResults = true;
-    rec.continuous = continuous;
+    rec.continuous = true;
     rec.onresult = (e) => {
       if (closed) return;
       results = Array.from(e.results);
@@ -166,12 +212,15 @@
   // ---------- áudio estilo WhatsApp: toca, fala, toca de novo e envia ----------
   let note = null;
 
-  function renderMic() {
+  function renderComposer() {
     const recording = !!note;
+    const hasText = $("input").value.trim().length > 0;
     $("micBtn").textContent = recording ? "⏹" : "🎤";
     $("micBtn").classList.toggle("on", recording);
+    $("micBtn").hidden = hasText && !recording;
+    $("sendBtn").hidden = !hasText || recording;
     $("recBar").hidden = !recording;
-    $("composer").classList.toggle("recording", recording);
+    $("input").hidden = recording;
   }
 
   function startNote() {
@@ -181,51 +230,57 @@
     setStatus("");
     $("recPreview").textContent = t.recording;
     note = listen({
-      continuous: true,
       onPreview: (text) => ($("recPreview").textContent = text || t.recording),
       onEnd: (text, error) => {
         const wasSending = note && note.sending;
         note = null;
-        renderMic();
+        renderComposer();
         if (!wasSending) { if (error && error !== "aborted") setStatus(MIC_ERRORS()[error] || ""); return; }
         if (text) sendUser(text, { audio: true });
         else setStatus(MIC_ERRORS()[error] || t.micNoSpeech);
       },
     });
-    renderMic();
+    renderComposer();
   }
 
   function sendNote() { if (note) { note.sending = true; note.stop(); } }
   function cancelNote() { if (note) { note.cancel(); } }
 
-  // ---------- conversa por voz (como uma chamada) ----------
+  // ---------- chamada: escuta contínua; uma pausa de 2,5 s envia ----------
   let callRec = null;
+  let silenceTimer = null;
   let silentTries = 0;
+  let heard = "";
 
-  function renderCall() {
-    $("callBar").hidden = !state.call;
-    $("callBtn").hidden = state.call || !SR;
-    $("micBtn").hidden = state.call;
-  }
+  const callState = (s) => ($("callState").textContent = s);
+  const caption = (s) => ($("callCaption").textContent = s || "");
 
   function startCall() {
     if (!SR) { setStatus(t.micUnsupported); return; }
+    if (state.busy) return;
     cancelNote();
     state.call = true;
     silentTries = 0;
-    renderCall();
+    $("callScreen").hidden = false;
     const last = [...state.messages].reverse().find((m) => m.role === "assistant");
-    if (!$("confirmCard").hidden) speak(t.confirmTitle + " " + $("confirmSummary").textContent + " " + t.sayYes, callListen);
-    else if (last) speak(last.content, callListen);
+    if (!$("confirmCard").hidden) callSay([t.confirmTitle, $("confirmSummary").textContent, t.sayYes].join(" "));
+    else if (last) callSay(last.content);
     else callListen();
+  }
+
+  function stopListening(send) {
+    clearTimeout(silenceTimer);
+    if (!callRec) return;
+    if (send) callRec.stop(); else callRec.cancel();
   }
 
   function endCall() {
     state.call = false;
-    if (callRec) { callRec.cancel(); callRec = null; }
+    stopListening(false);
+    callRec = null;
     stopSpeaking();
-    $("callStatus").textContent = "";
-    renderCall();
+    caption("");
+    $("callScreen").hidden = true;
     setStatus("");
   }
 
@@ -235,28 +290,33 @@
   }
 
   function callListen() {
-    if (!state.call || state.busy) return;
-    $("callStatus").textContent = "🎤 " + t.callListening;
+    if (!state.call || state.busy || callRec) return;
+    stopSpeaking();
+    heard = "";
+    callState("🎤 " + t.callListening);
+    caption("");
+    $("sendNowBtn").disabled = false;
+    const armSilence = () => {
+      clearTimeout(silenceTimer);
+      silenceTimer = setTimeout(() => { if (heard) stopListening(true); }, SILENCE_MS);
+    };
     callRec = listen({
-      continuous: false, // termina sozinho quando a pessoa faz uma pausa
-      onPreview: (text) => ($("callStatus").textContent = "🎤 " + (text || t.callListening)),
+      onPreview: (text) => { heard = text; caption(text); armSilence(); },
       onEnd: (text, error) => {
+        clearTimeout(silenceTimer);
         callRec = null;
         if (!state.call) return;
         if (text) {
           silentTries = 0;
-          $("callStatus").textContent = t.thinking;
+          callState(t.thinking);
           if (!$("confirmCard").hidden && isYes(text)) { addBubble("user", "🎤 " + text); generateCv(); }
           else sendUser(text, { audio: true });
           return;
         }
-        if (error && !["no-speech", "aborted"].includes(error)) {
-          $("callStatus").textContent = MIC_ERRORS()[error] || t.micNoSpeech;
-          return;
-        }
+        if (error && !["no-speech", "aborted"].includes(error)) { callState(MIC_ERRORS()[error] || t.micNoSpeech); return; }
         silentTries += 1;
         if (silentTries < 3) callListen();
-        else $("callStatus").textContent = t.tapToTalk;
+        else callState(t.tapToTalk);
       },
     });
   }
@@ -264,41 +324,49 @@
   // Depois de cada resposta do agente durante a chamada: fala e volta a ouvir.
   function callSay(text) {
     if (!state.call) return;
-    $("callStatus").textContent = "🔊 " + t.speaking;
+    callState("🔊 " + t.speaking);
+    caption(text);
+    $("sendNowBtn").disabled = true;
     speak(text, callListen);
   }
 
   // ---------- conversa ----------
+  const scrollDown = () => { const m = $("messages"); m.scrollTop = m.scrollHeight; };
+
   function addBubble(role, text) {
-    const b = el("div", { class: "msg " + role }, text);
+    const meta = el("span", { class: "meta" }, now());
     if (role === "assistant" && canSpeak) {
       const again = el("button", { type: "button", class: "replay", "aria-label": t.listen }, "🔊");
       again.addEventListener("click", () => speak(text));
-      b.append(again);
+      meta.prepend(again);
     }
+    if (role === "user") meta.append(" ✓✓");
+    const b = el("div", { class: "msg " + role, dir: "auto" }, text, meta);
+    $("typing")?.remove();
     $("messages").append(b);
-    b.scrollIntoView({ block: "end", behavior: "smooth" });
+    scrollDown();
   }
 
   function updateControls() {
-    $("finishBtn").hidden = !state.profile.name || !$("confirmCard").hidden;
+    $("finishBtn").hidden = !state.profile.full_name || !$("confirmCard").hidden;
     $("limitCard").hidden = state.messages.length < WARN_AT;
   }
 
   async function sendUser(text, { hidden = false, audio = false } = {}) {
-    text = (text || "").trim();
+    text = joinSpelled((text || "").trim());
     if (state.busy || !text) return;
-    if (state.messages.length + 1 > MAX_MESSAGES) { updateControls(); setStatus(t.tooLong); return; }
+    if (state.messages.length + 2 > MAX_MESSAGES) { updateControls(); setStatus(t.tooLong); if (state.call) callSay(t.tooLong); return; }
     state.messages.push({ role: "user", content: text });
     if (!hidden) addBubble("user", (audio ? "🎤 " : "") + text);
     setBusy(true);
-    setStatus(t.thinking);
+    setStatus("");
     let spoken = "";
     try {
       const data = await callAgent({ mode: "interview", lang: state.lang, messages: state.messages, profile: state.profile });
       if (data.profile) state.profile = data.profile;
       if (data.reply) {
         state.messages.push({ role: "assistant", content: data.reply });
+        setBusy(false);
         addBubble("assistant", data.reply);
         spoken = data.reply;
       }
@@ -306,10 +374,9 @@
         showConfirm(data.confirm.summary_user_language);
         spoken = [spoken, t.confirmTitle, data.confirm.summary_user_language, t.sayYes].filter(Boolean).join(" ");
       }
-      setStatus("");
     } catch {
       state.messages.pop();
-      if (!hidden && !audio) $("input").value = text;  // texto digitado volta para reenviar
+      if (!hidden && !audio) { $("input").value = text; renderComposer(); }  // texto digitado volta para reenviar
       setStatus(t.error);
       spoken = t.error;
     } finally {
@@ -323,15 +390,14 @@
     $("confirmSummary").textContent = summary || "";
     $("confirmCard").hidden = false;
     updateControls();
-    $("confirmCard").scrollIntoView({ block: "start", behavior: "smooth" });
   }
 
   // ---------- currículo ----------
   async function generateCv() {
-    if (!state.profile.name || state.busy) return;
+    if (!state.profile.full_name || state.busy) return;
     setBusy(true);
     setStatus(t.generating);
-    if (state.call) { $("callStatus").textContent = t.generating; }
+    if (state.call) { callState(t.generating); caption(""); }
     try {
       const { cv } = await callAgent({ mode: "cv", lang: state.lang, profile: state.profile });
       state.cv = cv;
@@ -341,54 +407,63 @@
       setStatus("");
       const wasCall = state.call;
       endCall();
+      setBusy(false);
       show("cv");
       if (wasCall) speak(t.cvReady);
     } catch {
+      setBusy(false);
       setStatus(t.error);
       if (state.call) callSay(t.error);
-    } finally {
-      setBusy(false);
     }
   }
 
   function renderCv(lang, d) {
     const L = window.CV_LABELS[lang];
-    const box = $("cv-" + lang);
     const parts = [];
-    parts.push(el("h1", {}, d.name || ""));
-    if (d.headline) parts.push(el("p", { class: "headline" }, d.headline));
-    const meta = [d.city, d.contact].filter(Boolean).join(" · ");
-    if (meta) parts.push(el("p", { class: "meta" }, meta));
+    const contact = [d.location, d.phone, d.email].filter(Boolean).join("  •  ");
+    parts.push(el("header", {},
+      el("h1", {}, d.name || ""),
+      d.headline ? el("p", { class: "headline" }, d.headline) : null,
+      contact ? el("p", { class: "contact" }, contact) : null));
 
-    const section = (title, nodes) => {
-      if (!nodes || !nodes.length) return;
-      parts.push(el("h2", {}, title), ...nodes);
+    const section = (title, ...nodes) => {
+      nodes = nodes.flat().filter(Boolean);
+      if (nodes.length) parts.push(el("h2", {}, title), ...nodes);
     };
+    const list = (items) => (items && items.length ? el("ul", {}, ...items.map((s) => el("li", {}, s))) : null);
 
-    if (d.summary) section(L.summary, [el("p", {}, d.summary)]);
+    if (d.objective) section(L.objective, el("p", {}, d.objective));
+    if (d.presentation) section(L.presentation, el("p", {}, d.presentation));
 
-    section(L.experience, (d.experience || []).filter((x) => x.role).map((x) => {
-      const sub = [x.place, x.country, x.period].filter(Boolean).join(" · ");
-      const bullets = (x.bullets || []).filter(Boolean);
-      const ul = bullets.length ? el("ul", {}, ...bullets.map((b) => el("li", {}, b))) : null;
-      return el("div", { class: "item" }, el("strong", {}, x.role), sub ? el("span", { class: "sub" }, sub) : null, ul);
-    }));
+    section(L.experience, (d.experience || []).map((x) =>
+      el("div", { class: "item" },
+        el("div", { class: "item-head" }, el("strong", {}, x.title), x.period ? el("span", { class: "when" }, x.period) : null),
+        (x.company || x.location) ? el("span", { class: "sub" }, [x.company, x.location].filter(Boolean).join(" — ")) : null,
+        list(x.bullets))));
 
-    section(L.education, (d.education || []).filter((x) => x.course).map((x) => {
-      const sub = [x.institution, x.country, x.period].filter(Boolean).join(" · ");
-      return el("div", { class: "item" }, el("strong", {}, x.course), sub ? el("span", { class: "sub" }, sub) : null);
-    }));
+    section(L.education, (d.education || []).map((x) =>
+      el("div", { class: "item" },
+        el("div", { class: "item-head" },
+          el("strong", {}, [x.degree, x.course].filter(Boolean).join(" — ")),
+          (x.status || x.year) ? el("span", { class: "when" }, [x.status, x.year].filter(Boolean).join(", ")) : null),
+        x.institution ? el("span", { class: "sub" }, x.institution) : null)));
 
-    const langs = (d.languages || []).filter((x) => x.language);
-    if (langs.length) section(L.languages, [el("ul", {}, ...langs.map((x) => el("li", {}, x.level ? `${x.language}: ${x.level}` : x.language)))]);
+    section(L.courses, list((d.courses || []).map((x) =>
+      [x.name, x.institution, x.hours ? x.hours + "h" : "", x.year].filter(Boolean).join(" — "))));
 
-    const skills = (d.skills || []).filter(Boolean);
-    if (skills.length) section(L.skills, [el("ul", {}, ...skills.map((s) => el("li", {}, s)))]);
+    section(L.languages, list((d.languages || []).map((x) => (x.level ? `${x.language}: ${x.level}` : x.language))));
 
-    if (d.availability) section(L.availability, [el("p", {}, d.availability)]);
+    const tech = list(d.technical_skills), soft = list(d.behavioral_skills);
+    if (tech || soft) {
+      parts.push(el("div", { class: "cols" },
+        tech ? el("div", {}, el("h2", {}, L.technical), tech) : null,
+        soft ? el("div", {}, el("h2", {}, L.behavioral), soft) : null));
+    }
+    if (d.licence) section(L.licence, el("p", {}, d.licence));
+    if (d.availability) section(L.availability, el("p", {}, d.availability));
 
     parts.push(el("p", { class: "note" }, L.note));
-    box.replaceChildren(...parts);
+    $("cv-" + lang).replaceChildren(...parts);
   }
 
   function selectTab(lang) {
@@ -397,7 +472,73 @@
       $("tab-" + l).classList.toggle("active", l === lang);
       $("tab-" + l).setAttribute("aria-selected", String(l === lang));
     }
-    if (state.cv) $("linkedinText").value = state.cv[lang].linkedin_about || "";
+  }
+
+  // ---------- LinkedIn passo a passo ----------
+  async function copyText(text, btn) {
+    try { await navigator.clipboard.writeText(text); }
+    catch {
+      const ta = el("textarea", {}, text);
+      document.body.append(ta); ta.select(); document.execCommand("copy"); ta.remove();
+    }
+    btn.textContent = t.copied;
+    setTimeout(() => (btn.textContent = t.copy), 1500);
+  }
+
+  function field(label, value) {
+    if (value === undefined || value === null || value === "" || value === false) return null;
+    const text = value === true ? "✓" : String(value);
+    const btn = el("button", { type: "button", class: "secondary" }, t.copy);
+    btn.addEventListener("click", () => copyText(text, btn));
+    return el("div", { class: "field" },
+      el("div", { class: "label" }, el("span", {}, label), value === true ? null : btn),
+      el("div", { class: "value" }, text));
+  }
+
+  function liFields(key, li) {
+    const F = window.LI_FIELDS;
+    switch (key) {
+      case "experiences":
+        return (li.experiences || []).map((x) => el("div", { class: "group" },
+          field(F.title, x.title), field(F.employment_type, x.employment_type), field(F.company, x.company),
+          field(F.place, x.location), field(F.start, x.start),
+          x.current ? field(F.current, true) : field(F.end, x.end), field(F.description, x.description)));
+      case "education":
+        return (li.education || []).map((x) => el("div", { class: "group" },
+          field(F.school, x.school), field(F.degree, x.degree), field(F.field, x.field), field(F.end, x.end)));
+      case "skills":
+      case "open_to_work_titles":
+        return (li[key] || []).map((s) => field(F[key], s));
+      case "languages":
+        return (li.languages || []).map((x) => el("div", { class: "group" },
+          field(F.languages, x.language), field("Proficiência", x.proficiency || x.level)));
+      default:
+        return [field(F[key] || key, li[key])];
+    }
+  }
+
+  function renderLinkedin(li) {
+    const steps = (window.LI_STEPS[state.lang] || window.LI_STEPS.en).map(([title, text, keys]) =>
+      el("li", {}, el("h3", {}, title), el("p", {}, text), ...keys.flatMap((k) => liFields(k, li)).filter(Boolean)));
+    $("liSteps").replaceChildren(...steps);
+  }
+
+  async function openLinkedin() {
+    show("li");
+    if (state.li) return;
+    $("liStatus").textContent = t.liLoading;
+    $("liSteps").replaceChildren();
+    $("liBtn").disabled = true;
+    try {
+      const { linkedin } = await callAgent({ mode: "linkedin", lang: state.lang, profile: state.profile });
+      state.li = linkedin;
+      renderLinkedin(linkedin);
+      $("liStatus").textContent = "";
+    } catch {
+      $("liStatus").textContent = t.error;
+    } finally {
+      $("liBtn").disabled = false;
+    }
   }
 
   // ---------- apagar tudo ----------
@@ -414,16 +555,32 @@
     b.addEventListener("click", () => { applyLanguage(code); show("consent"); });
     return b;
   }));
-  if (canSpeak) speechSynthesis.getVoices(); // carrega a lista de vozes
+  if (canSpeak) { speechSynthesis.getVoices(); speechSynthesis.onvoiceschanged = () => speechSynthesis.getVoices(); }
 
   $("consentListen").addEventListener("click", () => speak([t.consentTitle, ...t.consent, t.agree].join(". ")));
-  $("agreeBox").addEventListener("change", (e) => ($("startBtn").disabled = !e.target.checked));
-  $("startBtn").addEventListener("click", () => { show("chat"); renderCall(); sendUser(t.starter, { hidden: true }); });
+  $("agreeBox").addEventListener("change", (e) => ($("consentNext").disabled = !e.target.checked));
+  $("consentNext").addEventListener("click", () => { stopSpeaking(); show("tips"); });
+  $("tipsListen").addEventListener("click", () => speak([t.tipsTitle, ...t.tips].join(". ")));
+  $("startBtn").addEventListener("click", () => {
+    stopSpeaking();
+    show("chat");
+    $("callBtn").hidden = !SR;
+    renderComposer();
+    sendUser(t.starter, { hidden: true });
+  });
   $("composer").addEventListener("submit", (e) => {
     e.preventDefault();
     const text = $("input").value;
     $("input").value = "";
+    $("input").style.height = "";
+    renderComposer();
     sendUser(text);
+  });
+  $("input").addEventListener("input", () => {
+    const i = $("input");
+    i.style.height = "";
+    i.style.height = Math.min(i.scrollHeight, 128) + "px";
+    renderComposer();
   });
   $("input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("composer").requestSubmit(); }
@@ -433,7 +590,14 @@
   $("recCancel").addEventListener("click", cancelNote);
   $("callBtn").addEventListener("click", startCall);
   $("hangUpBtn").addEventListener("click", endCall);
-  $("callStatus").addEventListener("click", () => { if (state.call && !callRec && !state.busy) { silentTries = 0; callListen(); } });
+  $("sendNowBtn").addEventListener("click", () => stopListening(true));
+  $("talkBtn").addEventListener("click", () => {     // interrompe a fala e escuta
+    if (!state.call || state.busy) return;
+    silentTries = 0;
+    if (callRec) return;
+    stopSpeaking();
+    callListen();
+  });
   $("finishBtn").addEventListener("click", () => sendUser(t.finishNow, { hidden: true }));
   $("limitFinish").addEventListener("click", () => sendUser(t.finishNow, { hidden: true }));
   $("limitRestart").addEventListener("click", deleteAll);
@@ -443,13 +607,11 @@
   $("tab-pt").addEventListener("click", () => selectTab("pt"));
   $("tab-en").addEventListener("click", () => selectTab("en"));
   $("printBtn").addEventListener("click", () => window.print());
-  $("copyBtn").addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText($("linkedinText").value); }
-    catch { $("linkedinText").select(); document.execCommand("copy"); }
-    $("copyBtn").textContent = t.copied;
-    setTimeout(() => ($("copyBtn").textContent = t.copy), 1500);
-  });
+  $("liBtn").addEventListener("click", openLinkedin);
+  $("liBack").addEventListener("click", () => show("cv"));
   $("deleteAll").addEventListener("click", deleteAll);
+  $("deleteAll2").addEventListener("click", deleteAll);
 
+  window.__fikra = { joinSpelled, forSpeech, state }; // usado nos testes
   show("lang");
 })();
