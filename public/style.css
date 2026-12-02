@@ -74,6 +74,8 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .avatar.big { width: 110px; height: 110px; font-size: 3rem; background: #fff; color: var(--green); }
 .call-top strong { font-size: 1.3rem; }
 #callState { opacity: .85; }
+.pulse { width: 150px; height: 150px; border-radius: 50%; border: 3px solid rgba(255,255,255,.5); animation: ring 1.8s ease-out infinite; }
+@keyframes ring { from { transform: scale(.6); opacity: 1; } to { transform: scale(1.3); opacity: 0; } }
 .caption { max-width: 620px; text-align: center; font-size: 1.15rem; line-height: 1.5; min-height: 4.5em; max-height: 40vh; overflow-y: auto; unicode-bidi: plaintext; }
 .call-actions { display: flex; gap: 1rem; flex-wrap: wrap; justify-content: center; }
 .call-btn { min-width: 96px; padding: .9rem 1rem; border-radius: 40px; color: #fff; font-weight: 600; }

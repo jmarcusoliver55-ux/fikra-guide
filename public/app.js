@@ -118,8 +118,8 @@
       const list = voices.filter((x) => x.lang.toLowerCase().replace("_", "-").startsWith(w));
       if (!list.length) continue;
       const score = (v) =>
-        (/natural|neural|online/i.test(v.name) ? 4 : 0) + (/google/i.test(v.name) ? 3 : 0) +
-        (/premium|enhanced/i.test(v.name) ? 2 : 0) + (v.localService === false ? 1 : 0);
+        (/natural|neural/i.test(v.name) ? 4 : 0) + (/google/i.test(v.name) ? 3 : 0) +
+        (/premium|enhanced/i.test(v.name) ? 2 : 0) + (v.localService !== false ? 1 : 0);
       return list.sort((a, b) => score(b) - score(a))[0];
     }
     return null;
@@ -137,24 +137,66 @@
     return s.trim();
   }
 
-  // Fala o texto e chama onDone uma única vez quando termina (com reserva de tempo,
-  // porque alguns navegadores não avisam o fim da fala).
-  function speak(text, onDone) {
-    let done = false;
-    const finish = () => { if (!done) { done = true; clearTimeout(timer); onDone && onDone(); } };
-    const said = forSpeech(text);
-    const timer = setTimeout(finish, 4000 + said.length * 90);
-    if (!canSpeak || !said) { finish(); return; }
-    speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(said);
-    const v = pickVoice();
-    if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = t.speech; }
-    u.rate = state.lang === "ar" ? 0.95 : 1;
-    u.onend = finish;
-    u.onerror = finish;
-    speechSynthesis.speak(u);
+  // Divide em frases curtas: no Chrome, falas longas com voz online param no meio
+  // ou nem começam.
+  function chunks(text) {
+    const parts = text.split(/(?<=[.!?؟،;:])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
+    const out = [];
+    for (const p of parts) {
+      if (out.length && (out[out.length - 1] + " " + p).length <= 160) out[out.length - 1] += " " + p;
+      else out.push(p);
+    }
+    return out;
   }
-  const stopSpeaking = () => canSpeak && speechSynthesis.cancel();
+
+  // Fala o texto e chama onDone uma única vez quando termina.
+  // Se a voz escolhida não começar em 2,5 s, tenta de novo com a voz padrão do aparelho.
+  let speechRun = 0;
+  function speak(text, onDone) {
+    const run = ++speechRun;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(total);
+      if (run === speechRun) onDone && onDone();
+    };
+    const said = forSpeech(text);
+    const total = setTimeout(finish, 6000 + said.length * 110);
+    if (!canSpeak || !said) { finish(); return; }
+    const list = chunks(said);
+    let i = 0, useVoice = true, retried = false;
+    speechSynthesis.cancel();
+
+    const next = () => {
+      if (done || run !== speechRun) return;
+      if (i >= list.length) { finish(); return; }
+      const u = new SpeechSynthesisUtterance(list[i]);
+      const v = useVoice ? pickVoice() : null;
+      if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = t.speech; }
+      u.rate = state.lang === "ar" ? 0.95 : 1;
+      let started = false, over = false;
+      const end = () => { if (over) return; over = true; clearTimeout(watch); i += 1; next(); };
+      const retry = () => {
+        if (over) return;
+        over = true;
+        clearTimeout(watch);
+        speechSynthesis.cancel();
+        if (retried) { finish(); return; }
+        retried = true;
+        useVoice = false;
+        setTimeout(next, 80);
+      };
+      u.onstart = () => { started = true; };
+      u.onend = () => (started ? end() : retry());
+      u.onerror = (e) => { if (e && (e.error === "interrupted" || e.error === "canceled")) return; started ? end() : retry(); };
+      const watch = setTimeout(() => { if (!started) retry(); }, 2500);
+      speechSynthesis.resume();
+      speechSynthesis.speak(u);
+    };
+    setTimeout(next, 80); // o Chrome às vezes ignora uma fala dada logo depois de cancel()
+  }
+  const stopSpeaking = () => { speechRun++; if (canSpeak) speechSynthesis.cancel(); };
 
   // ---------- escuta (voz para texto) ----------
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -253,7 +295,7 @@
   let heard = "";
 
   const callState = (s) => ($("callState").textContent = s);
-  const caption = (s) => ($("callCaption").textContent = s || "");
+  const caption = () => {}; // a chamada é só áudio: sem texto na tela
 
   function startCall() {
     if (!SR) { setStatus(t.micUnsupported); return; }
@@ -301,7 +343,7 @@
       silenceTimer = setTimeout(() => { if (heard) stopListening(true); }, SILENCE_MS);
     };
     callRec = listen({
-      onPreview: (text) => { heard = text; caption(text); armSilence(); },
+      onPreview: (text) => { heard = text; callState("🎤 " + t.callHearing); armSilence(); },
       onEnd: (text, error) => {
         clearTimeout(silenceTimer);
         callRec = null;
@@ -315,7 +357,7 @@
         }
         if (error && !["no-speech", "aborted"].includes(error)) { callState(MIC_ERRORS()[error] || t.micNoSpeech); return; }
         silentTries += 1;
-        if (silentTries < 3) callListen();
+        if (silentTries < 8) callListen();
         else callState(t.tapToTalk);
       },
     });
@@ -325,7 +367,6 @@
   function callSay(text) {
     if (!state.call) return;
     callState("🔊 " + t.speaking);
-    caption(text);
     $("sendNowBtn").disabled = true;
     speak(text, callListen);
   }
