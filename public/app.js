@@ -108,31 +108,14 @@
 
   // ---------- fala (texto para voz) ----------
   const canSpeak = "speechSynthesis" in window;
-  // iPhone/iPad (Safari e Chrome usam o mesmo motor): voz e microfone só começam
-  // a partir de um toque da pessoa.
-  const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-  const keep = []; // o Chrome descarta falas sem referência e o "fim" nunca chega
-  function unlockSpeech() {
-    if (!canSpeak || unlockSpeech.done) return;
-    unlockSpeech.done = true;
-    const u = new SpeechSynthesisUtterance(" ");
-    u.volume = 0;
-    keep.push(u);
-    speechSynthesis.speak(u);
-  }
 
-  // Prefere vozes mais naturais (Natural/Online/Neural/Google) no idioma certo.
   function pickVoice() {
     if (!canSpeak) return null;
     const voices = speechSynthesis.getVoices();
     const wanted = [t.speech.toLowerCase(), t.speech.slice(0, 2).toLowerCase(), ...(t.voiceFallback ? [t.voiceFallback] : [])];
     for (const w of wanted) {
-      const list = voices.filter((x) => x.lang.toLowerCase().replace("_", "-").startsWith(w));
-      if (!list.length) continue;
-      const score = (v) =>
-        (/natural|neural/i.test(v.name) ? 4 : 0) + (/google/i.test(v.name) ? 3 : 0) +
-        (/premium|enhanced/i.test(v.name) ? 2 : 0) + (v.localService !== false ? 1 : 0);
-      return list.sort((a, b) => score(b) - score(a))[0];
+      const v = voices.find((x) => x.lang.toLowerCase().replace("_", "-").startsWith(w));
+      if (v) return v;
     }
     return null;
   }
@@ -149,79 +132,24 @@
     return s.trim();
   }
 
-  // Divide em frases curtas: no Chrome, falas longas com voz online param no meio
-  // ou nem começam.
-  function chunks(text) {
-    const parts = text.split(/(?<=[.!?؟،;:])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
-    const out = [];
-    for (const p of parts) {
-      if (out.length && (out[out.length - 1] + " " + p).length <= 160) out[out.length - 1] += " " + p;
-      else out.push(p);
-    }
-    return out;
-  }
-
-  // Fala o texto e chama onDone uma única vez quando termina.
-  // Se a voz escolhida não começar em 2,5 s, tenta de novo com a voz padrão do aparelho.
-  let speechRun = 0;
+  // Fala o texto e chama onDone uma única vez quando termina (com reserva de tempo,
+  // porque alguns navegadores não avisam o fim da fala).
+  // Mesma forma da versão que funcionava (fala direto, sem atraso).
   function speak(text, onDone) {
-    const run = ++speechRun;
     let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(total);
-      if (run === speechRun) onDone && onDone();
-    };
+    const finish = () => { if (!done) { done = true; clearTimeout(timer); onDone && onDone(); } };
     const said = forSpeech(text);
-    const total = setTimeout(finish, 6000 + said.length * 110);
+    const timer = setTimeout(finish, 4000 + said.length * 90);
     if (!canSpeak || !said) { finish(); return; }
-    const list = chunks(said);
-    let i = 0, useVoice = true, retried = false;
-    const wasSpeaking = speechSynthesis.speaking || speechSynthesis.pending;
-    if (wasSpeaking) speechSynthesis.cancel();
-
-    const next = () => {
-      if (done || run !== speechRun) return;
-      if (i >= list.length) { finish(); return; }
-      const u = new SpeechSynthesisUtterance(list[i]);
-      const v = useVoice ? pickVoice() : null;
-      if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = t.speech; }
-      u.rate = state.lang === "ar" ? 0.95 : 1;
-      let started = false, over = false;
-      const end = () => { if (over) return; over = true; clearTimeout(watch); clearInterval(poll); i += 1; next(); };
-      const retry = () => {
-        if (over) return;
-        over = true;
-        clearTimeout(watch);
-        clearInterval(poll);
-        speechSynthesis.cancel();
-        if (retried) { finish(); return; }
-        retried = true;
-        useVoice = false;
-        setTimeout(next, 80);
-      };
-      u.onstart = () => { started = true; };
-      u.onend = () => (started ? end() : retry());
-      u.onerror = (e) => { if (e && (e.error === "interrupted" || e.error === "canceled")) return; started ? end() : retry(); };
-      const watch = setTimeout(() => { if (!started) retry(); }, 2500);
-      // Reserva: se o navegador parou de falar e não avisou, segue em frente.
-      let quiet = 0;
-      const poll = setInterval(() => {
-        if (!started) return;
-        quiet = speechSynthesis.speaking ? 0 : quiet + 1;
-        if (quiet >= 3) end();
-      }, 300);
-      keep.push(u);
-      if (keep.length > 20) keep.splice(0, keep.length - 20);
-      speechSynthesis.resume();
-      speechSynthesis.speak(u);
-    };
-    // No iPhone a fala precisa sair já, dentro do toque. No Chrome, uma pausa curta
-    // depois de cancel() evita que a fala seja ignorada.
-    if (IOS || !wasSpeaking) next(); else setTimeout(next, 80);
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(said);
+    const v = pickVoice();
+    if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = t.speech; }
+    u.onend = finish;
+    u.onerror = finish;
+    speechSynthesis.speak(u);
   }
-  const stopSpeaking = () => { speechRun++; if (canSpeak) speechSynthesis.cancel(); };
+  const stopSpeaking = () => canSpeak && speechSynthesis.cancel();
 
   // ---------- escuta (voz para texto) ----------
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -252,12 +180,12 @@
 
   // Abre o microfone. onEnd(texto, erro) é chamado UMA vez, quando termina.
   // Depois disso, qualquer resultado atrasado é ignorado (evita texto voltando).
-  function listen({ onPreview, onEnd }) {
+  function listen({ continuous, onPreview, onEnd }) {
     const rec = new SR();
     let results = [], error = null, closed = false, cancelled = false;
     rec.lang = t.speech;
     rec.interimResults = true;
-    rec.continuous = true;
+    rec.continuous = continuous;
     rec.onresult = (e) => {
       if (closed) return;
       results = Array.from(e.results);
@@ -297,6 +225,7 @@
     setStatus("");
     $("recPreview").textContent = t.recording;
     note = listen({
+      continuous: true,
       onPreview: (text) => ($("recPreview").textContent = text || t.recording),
       onEnd: (text, error) => {
         const wasSending = note && note.sending;
@@ -363,12 +292,9 @@
     callState("🎤 " + t.callListening);
     caption("");
     $("sendNowBtn").disabled = false;
-    const armSilence = () => {
-      clearTimeout(silenceTimer);
-      silenceTimer = setTimeout(() => { if (heard) stopListening(true); }, SILENCE_MS);
-    };
     callRec = listen({
-      onPreview: (text) => { heard = text; callState("🎤 " + t.callHearing); armSilence(); },
+      continuous: false, // como na versão que funcionava: termina sozinho na pausa
+      onPreview: (text) => { heard = text; callState("🎤 " + t.callHearing); },
       onEnd: (text, error) => {
         clearTimeout(silenceTimer);
         callRec = null;
@@ -382,7 +308,7 @@
         }
         if (error && !["no-speech", "aborted"].includes(error)) { callState(MIC_ERRORS()[error] || t.micNoSpeech); return; }
         silentTries += 1;
-        if (silentTries < 8 && !IOS) callListen();
+        if (silentTries < 3) callListen();
         else callState(t.tapToTalk);
       },
     });
@@ -394,7 +320,7 @@
     callState("🔊 " + t.speaking);
     $("sendNowBtn").disabled = true;
     // No iPhone o microfone só abre com um toque: depois de falar, espera o "Falar".
-    speak(text, IOS ? () => { if (state.call) callState("👆 " + t.tapToTalk); } : callListen);
+    speak(text, callListen);
   }
 
   // ---------- conversa ----------
@@ -617,7 +543,6 @@
   }
 
   // ---------- eventos ----------
-  document.addEventListener("click", unlockSpeech, true); // libera a voz no primeiro toque
   $("langButtons").replaceChildren(...Object.entries(window.I18N).map(([code, s]) => {
     const b = el("button", { type: "button", lang: s.speech, dir: s.dir }, s.name);
     b.addEventListener("click", () => { applyLanguage(code); show("consent"); });
