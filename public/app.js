@@ -360,20 +360,28 @@
 
   function updateControls() {
     $("finishBtn").hidden = !state.profile.full_name || !$("confirmCard").hidden;
-    $("limitCard").hidden = state.messages.length < WARN_AT;
+    $("limitCard").hidden = true; // sem limite: a conversa usa só as últimas mensagens
+  }
+
+  // Manda só as últimas mensagens: tudo o que importa já está salvo no perfil,
+  // então a conversa pode ser longa sem estourar o limite do servidor.
+  function recent() {
+    const keep = 40;
+    let start = Math.max(0, state.messages.length - keep);
+    while (start < state.messages.length && state.messages[start].role !== "user") start++;
+    return state.messages.slice(start);
   }
 
   async function sendUser(text, { hidden = false, audio = false } = {}) {
     text = joinSpelled((text || "").trim());
     if (state.busy || !text) return;
-    if (state.messages.length + 2 > MAX_MESSAGES) { updateControls(); setStatus(t.tooLong); if (state.call) callSay(t.tooLong); return; }
     state.messages.push({ role: "user", content: text });
     if (!hidden) addBubble("user", (audio ? "🎤 " : "") + text);
     setBusy(true);
     setStatus("");
     let spoken = "";
     try {
-      const data = await callAgent({ mode: "interview", lang: state.lang, messages: state.messages, profile: state.profile });
+      const data = await callAgent({ mode: "interview", lang: state.lang, messages: recent(), profile: state.profile });
       if (data.profile) state.profile = data.profile;
       if (data.reply) {
         state.messages.push({ role: "assistant", content: data.reply });
