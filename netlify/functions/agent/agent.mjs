@@ -47,6 +47,116 @@ const json = (status, body) =>
     headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
   });
 
+// ---------- juntar o que chega ao que já está salvo ----------
+// A IA manda só o que mudou. Empregos e estudos são casados pelo índice ou pelo nome e
+// nunca são apagados por omissão: um envio parcial não some com o resto do currículo.
+const norm = (v) => String(v ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const HELPERS = ["index", "remove", "replace_activities"];
+const strip = (x) => {
+  const o = {};
+  for (const [k, v] of Object.entries(x || {})) if (!HELPERS.includes(k) && v !== undefined && v !== null && v !== "") o[k] = v;
+  return o;
+};
+function unionList(a, b) {
+  const out = list(a).slice();
+  const key = (x) => (typeof x === "string" ? norm(x) : JSON.stringify(x));
+  const seen = new Set(out.map(key));
+  for (const x of list(b)) if (!seen.has(key(x))) { seen.add(key(x)); out.push(x); }
+  return out;
+}
+const ITEM_KEYS = {
+  experience: (x) => [norm(x.employer_original || x.employer_latin), norm(x.role || x.role_said)],
+  education: (x) => [norm(x.institution_original || x.institution_latin), norm(x.course || x.level)],
+  courses: (x) => [norm(x.institution), norm(x.name)],
+  languages: (x) => ["", norm(x.language)],
+};
+function findItem(items, item, kind) {
+  const [a, b] = ITEM_KEYS[kind](item);
+  if (!a && !b) return -1;
+  return items.findIndex((x) => {
+    if (!x) return false;
+    const [xa, xb] = ITEM_KEYS[kind](x);
+    if (a && xa) return a === xa && (!b || !xb || b === xb);
+    return !!b && b === xb;
+  });
+}
+function mergeItems(current, incoming, kind, preferExisting) {
+  const out = list(current).map((x) => ({ ...x }));
+  for (const raw of list(incoming)) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = strip(raw);
+    const byIndex = Number.isInteger(raw.index) && raw.index >= 0 && raw.index < out.length && out[raw.index];
+    const i = byIndex ? raw.index : findItem(out, item, kind);
+    if (raw.remove === true) { if (i >= 0) out[i] = null; continue; }
+    if (i < 0) { if (Object.keys(item).length) out.push(item); continue; }
+    const cur = out[i];
+    for (const [k, v] of Object.entries(item)) {
+      if (Array.isArray(v)) cur[k] = k === "activities" && raw.replace_activities === true ? list(v) : unionList(cur[k], v);
+      else if (typeof v === "string" && typeof cur[k] === "string" && norm(v) === norm(cur[k])) continue; // mesma coisa: mantém a grafia salva
+      else if (!preferExisting || cur[k] === undefined || cur[k] === "") cur[k] = v;
+    }
+  }
+  return out.filter(Boolean);
+}
+const ADDITIVE = ["technical_skills", "behavioral_skills", "completed_topics"];
+
+// preferExisting: o que já foi dito pela pessoa vale mais (usado ao ler um documento).
+export function mergeProfile(base, add, { preferExisting = false } = {}) {
+  const out = cleanProfile(base);
+  for (const [k, v] of Object.entries(cleanProfile(add))) {
+    if (k in ITEM_KEYS) {
+      const m = mergeItems(out[k], v, k, preferExisting);
+      if (m.length) out[k] = m; else delete out[k];
+    } else if (ADDITIVE.includes(k)) {
+      const m = unionList(out[k], v);
+      if (m.length) out[k] = m;
+    } else if (k === "work_documents" && v && typeof v === "object") {
+      out[k] = preferExisting ? { ...v, ...(out[k] || {}) } : { ...(out[k] || {}), ...v };
+    } else if (Array.isArray(v)) {
+      if (!preferExisting || !list(out[k]).length) out[k] = list(v);
+    } else if (v !== "" && (!preferExisting || out[k] === undefined || out[k] === "")) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+// ---------- chamadas de ferramenta escritas como texto ----------
+// Às vezes a IA escreve "update_profile({...})" na mensagem em vez de usar a ferramenta.
+// Aqui o comando sai do texto (a pessoa nunca vê código) e os dados são salvos mesmo assim.
+const PSEUDO = "update_profile|request_confirmation|search_occupations|get_occupation_profile";
+function closeBrace(s, i) {
+  let depth = 0, inStr = false, esc = false;
+  for (let j = i; j < s.length; j++) {
+    const c = s[j];
+    if (inStr) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === '"') inStr = false; continue; }
+    if (c === '"') inStr = true;
+    else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return j;
+  }
+  return -1;
+}
+export function extractPseudoCalls(text) {
+  let s = String(text || "");
+  const calls = [];
+  s = s.replace(/<(function_calls|invoke|tool_use|tool_call)\b[\s\S]*?(<\/\1>|$)/gi, "");
+  s = s.replace(/```[\s\S]*?(```|$)/g, "");
+  const re = new RegExp(`_?(${PSEUDO})\\s*[:(]?\\s*(?=\\{)`, "i");
+  for (let guard = 0; guard < 10; guard++) {
+    const m = re.exec(s);
+    if (!m) break;
+    const open = m.index + m[0].length;
+    const end = closeBrace(s, open);
+    if (end < 0) { s = s.slice(0, m.index); break; }     // comando cortado: descarta o resto
+    try { calls.push({ name: m[1].toLowerCase(), input: JSON.parse(s.slice(open, end + 1)) }); } catch { /* JSON inválido: só remove */ }
+    let k = end + 1;
+    while (k < s.length && /[)\s;]/.test(s[k]) && s[k] !== "\n") k++;
+    s = s.slice(0, m.index) + s.slice(k);
+  }
+  s = s.replace(new RegExp(`_?(${PSEUDO})\\s*\\(\\s*\\)?`, "gi"), "");
+  return { text: s.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim(), calls };
+}
+
 // ---------- o que já sabemos e o que falta ----------
 // Calculado aqui, não pela IA: assim o agente pergunta só o que falta de verdade.
 const list = (v) => (Array.isArray(v) ? v.filter((x) => x !== null && x !== undefined && x !== "") : []);
@@ -63,14 +173,20 @@ export function gapsOf(profile) {
   if (!jobs.length && !done.has("experience")) {
     g.push({ topic: "experience", ask: "Their work story: what they did, where and when (most recent first; formal or informal)" });
   }
+  const yearOf = (v) => {
+    if (/atual|present|hoje|current|actual/i.test(String(v || ""))) return 9999;
+    const y = String(v || "").match(/(19|20)\d{2}/g);
+    return y ? Number(y[y.length - 1]) : 0;
+  };
+  const recent = new Set(jobs.map((x, i) => [i, Math.max(yearOf(x.end), yearOf(x.start))]).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([i]) => i));
   jobs.forEach((x, i) => {
     const name = x.role || x.role_said || `job ${i + 1}`;
     const miss = [];
     if (!x.employer_original && !x.employer_latin && !x.self_employed && !x.employer_unknown) miss.push("where (employer, or own work; if they don't know, set employer_unknown)");
-    if (!x.city && !x.country) miss.push("city or country");
     if (!x.start) miss.push("roughly when (start and end)");
-    if (!list(x.activities).length) miss.push("what they did day to day");
-    if (miss.length) g.push({ topic: "experience", ask: `Job "${name}": ${miss.join("; ")}` });
+    if (recent.has(i) && !x.city && !x.country) miss.push("city or country");
+    if (recent.has(i) && !list(x.activities).length) miss.push("what they did day to day");
+    if (miss.length) g.push({ topic: "experience", ask: `Job [${i}] "${name}": ${miss.join("; ")}` });
   });
   if (jobs.length && !done.has("experience")) {
     g.push({ topic: "experience", ask: "Once: any other work not mentioned yet (in Brazil, informal, odd jobs, family business, volunteering)" });
@@ -118,7 +234,8 @@ export function cleanMessages(messages) {
   const out = [];
   for (const m of messages) {
     if (!m || (m.role !== "user" && m.role !== "assistant") || typeof m.content !== "string") continue;
-    const content = m.content.trim().slice(0, m.role === "user" ? MAX_USER_CHARS : MAX_ASSISTANT_CHARS);
+    const raw = m.role === "assistant" ? extractPseudoCalls(m.content).text : m.content;
+    const content = raw.trim().slice(0, m.role === "user" ? MAX_USER_CHARS : MAX_ASSISTANT_CHARS);
     if (!content) continue;
     const last = out[out.length - 1];
     if (last && last.role === m.role) last.content += "\n" + content;
@@ -199,9 +316,7 @@ export function runTools(content, profile) {
     used.push(block.name);
     let out;
     if (block.name === "update_profile") {
-      const add = cleanProfile(block.input);
-      if (add.completed_topics) add.completed_topics = [...new Set([...list(next.completed_topics), ...list(add.completed_topics)])];
-      next = { ...next, ...add };
+      next = mergeProfile(next, block.input);
       out = "Saved.";
     } else if (block.name === "request_confirmation") {
       confirm = { summary_user_language: String(block.input?.summary_user_language || "") };
@@ -238,15 +353,30 @@ export async function interviewTurn(key, body, now = () => Date.now()) {
   let reply = "";
   let confirm = null;
   const toolsUsed = [];
+  let steps = 0, pseudo = 0, reserve = false;
+
+  // Comandos escritos como texto: salva os dados e tira o comando da mensagem.
+  const takePseudo = (text) => {
+    const ex = extractPseudoCalls(text);
+    const calls = ex.calls.filter((c) => c.name === "update_profile" || c.name === "request_confirmation");
+    if (calls.length) {
+      pseudo += calls.length;
+      const ran = runTools(calls.map((c, i) => ({ type: "tool_use", id: "text" + i, name: c.name, input: c.input })), profile);
+      profile = ran.profile;
+      if (ran.confirm) confirm = ran.confirm;
+    }
+    return ex.text;
+  };
 
   for (let step = 0; step < MAX_STEPS; step++) {
     const finalStep = step === MAX_STEPS - 1 || now() - t0 > TIME_BUDGET_MS;
+    steps = step + 1;
     let res;
     try {
       res = await callClaude(key, {
         model: MODEL,
         max_tokens: MAX_TOKENS.interview,
-        system: interviewPrompt(body.lang, profile, { cbo: cboAvailable, first, start, doc, missing: gapsOf(profile).map((x) => x.ask) }),
+        system: interviewPrompt(body.lang, profile, { cbo: cboAvailable, first, start, doc, missing: gapsOf(profile).map((x) => x.ask), toolsOff: finalStep }),
         tools,
         ...(finalStep ? { tool_choice: { type: "none" } } : {}),
         messages: convo,
@@ -255,8 +385,10 @@ export async function interviewTurn(key, body, now = () => Date.now()) {
       if (step === 0) throw e;
       break; // usa o que já tiver; a reserva abaixo garante uma mensagem
     }
-    const content = sanitize(res.content);
-    const text = textOf(content);
+    const raw = sanitize(res.content);
+    const text = takePseudo(textOf(raw));
+    // o histórico que volta para a IA leva só o texto limpo
+    const content = raw.flatMap((b) => (b.type !== "text" ? [b] : text ? [{ type: "text", text }] : []));
     if (text) reply = text; // fica a mensagem mais recente
     const uses = content.filter((b) => b.type === "tool_use");
     if (!uses.length) break;
@@ -279,15 +411,17 @@ export async function interviewTurn(key, body, now = () => Date.now()) {
       ? "(The summary is now shown to the person. Ask them to check it and confirm or correct.)"
       : "(Your notes were saved. Now write your next short message to the person.)";
     const last = messages[messages.length - 1];
+    reserve = true;
     const plain = await callClaude(key, {
       model: MODEL,
       max_tokens: 600,
-      system: interviewPrompt(body.lang, profile, { cbo: false, first, start, doc, missing: gapsOf(profile).map((x) => x.ask) }),
+      system: interviewPrompt(body.lang, profile, { cbo: false, first, start, doc, missing: gapsOf(profile).map((x) => x.ask), toolsOff: true }),
       messages: [...messages.slice(0, -1), { role: "user", content: last.content + "\n\n" + note }],
     });
-    reply = textOf(sanitize(plain.content));
+    reply = takePseudo(textOf(sanitize(plain.content)));
   }
 
+  console.log("turn", JSON.stringify({ ms: now() - t0, steps, tools: toolsUsed, pseudo, reserve, missing: gapsOf(profile).length }));
   return { reply, profile, confirm, progress: progressOf(profile), tools_used: toolsUsed };
 }
 
@@ -446,21 +580,9 @@ export async function linkedinTurn(key, body) {
 // Junta o que foi lido do documento ao perfil. O que a pessoa já disse vale mais;
 // listas são somadas sem repetir. Documentos e objetivo nunca vêm do arquivo.
 export function mergeImported(profile, found) {
-  const base = cleanProfile(profile);
   const add = cleanProfile(found);
   for (const k of PRIVATE_KEYS) delete add[k];
-  const out = { ...base };
-  for (const [k, v] of Object.entries(add)) {
-    if (Array.isArray(v)) {
-      const cur = Array.isArray(out[k]) ? out[k] : [];
-      const seen = new Set(cur.map((x) => JSON.stringify(x)));
-      out[k] = [...cur, ...v.filter((x) => x !== "" && !seen.has(JSON.stringify(x)))];
-      if (!out[k].length) delete out[k];
-    } else if (v !== "" && (out[k] === undefined || out[k] === "")) {
-      out[k] = v;
-    }
-  }
-  return out;
+  return mergeProfile(profile, add, { preferExisting: true });
 }
 
 export async function importTurn(key, body) {

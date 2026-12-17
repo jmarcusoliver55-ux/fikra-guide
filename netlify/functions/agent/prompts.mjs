@@ -45,12 +45,28 @@ const EDUCATION = {
   },
 };
 
+// Para editar um item já salvo sem reenviar a lista inteira.
+const EDIT = {
+  index: { type: "integer", description: "Position of this item in ALREADY KNOWN ([0], [1]...) when changing an item that is already saved. Omit for a new item" },
+  remove: { type: "boolean", description: "True (with index) only to delete an item the person says is wrong" },
+};
+const EXPERIENCE_EDIT = {
+  type: "object",
+  properties: {
+    ...EDIT,
+    ...EXPERIENCE.properties,
+    replace_activities: { type: "boolean", description: "True only when the person corrected the activities of this job: then the activities you send replace the saved ones. Otherwise they are added" },
+  },
+};
+const EDUCATION_EDIT = { type: "object", properties: { ...EDIT, ...EDUCATION.properties } };
+
 export const INTERVIEW_TOOLS = [
   {
     name: "update_profile",
     description:
-      "Save confirmed facts as soon as you learn them. Send only fields that are new or changed. " +
-      "A list you send REPLACES the previous list, so always send the full updated list. " +
+      "Save facts as soon as you learn them, in the same turn. Send ONLY what is new or changed; what you do not send stays saved. " +
+      "Jobs and studies: send only the items that changed. To change a saved one, include its index from ALREADY KNOWN (the fields you send are merged into it, and activities are added to the saved ones). To add a new one, omit the index. To delete one, send {index, remove: true}. " +
+      "Skills are added to the saved ones. target_roles replaces the previous choice. " +
       "Write values in Brazilian Portuguese using standard CV vocabulary, except names of people, employers and institutions, which keep the exact spelling the person confirmed. " +
       "Never save forbidden data (document numbers, type of visa or migration status, religion, health, age, family, criminal or illegal activities). " +
       "For work documents, save only yes/no answers in work_documents.",
@@ -74,8 +90,8 @@ export const INTERVIEW_TOOLS = [
             needs_help: { type: "boolean", description: "True if any document is missing or unsure, so the partner organisation can follow up" },
           },
         },
-        experience: { type: "array", items: EXPERIENCE },
-        education: { type: "array", items: EDUCATION },
+        experience: { type: "array", items: EXPERIENCE_EDIT, description: "Only the jobs that are new or changed (see the tool description)" },
+        education: { type: "array", items: EDUCATION_EDIT, description: "Only the studies that are new or changed (see the tool description)" },
         courses: { type: "array", items: { type: "object", properties: { name: S, institution: S, year: S, hours: S } } },
         languages: {
           type: "array",
@@ -155,7 +171,7 @@ export const IMPORT_STUDY_TOOL = {
   input_schema: {
     type: "object",
     properties: {
-      education: PP.education,
+      education: { type: "array", items: EDUCATION },
       courses: { ...PP.courses, description: "Short courses and certificates, at most 6, most relevant first" },
       languages: PP.languages,
       technical_skills: { type: "array", items: S, description: "At most 12 hard skills, tools or software written in the document, in Portuguese" },
@@ -215,15 +231,15 @@ function knownOf(p) {
   const out = [];
   if (p.city) out.push(`Lives in ${[p.city, p.state].filter(Boolean).join(", ")}`);
   if (L(p.target_roles).length) out.push(`Wants to work as: ${L(p.target_roles).join(", ")}`);
-  for (const x of L(p.experience)) out.push(`Job: ${x.role || x.role_said || "?"}${x.employer_original ? " at " + x.employer_original : ""}${x.start ? ` (${[x.start, x.end].filter(Boolean).join("–")})` : ""}`);
-  for (const x of L(p.education)) out.push(`Study: ${[x.level, x.course, x.institution_original].filter(Boolean).join(", ")}`);
+  L(p.experience).forEach((x, i) => out.push(`Job [${i}]: ${x.role || x.role_said || "?"}${x.employer_original ? " at " + x.employer_original : ""}${x.start ? ` (${[x.start, x.end].filter(Boolean).join("–")})` : ""}; activities saved: ${L(x.activities).length}`));
+  L(p.education).forEach((x, i) => out.push(`Study [${i}]: ${[x.level, x.course, x.institution_original].filter(Boolean).join(", ")}`));
   if (L(p.languages).length) out.push(`Languages: ${L(p.languages).map((l) => [l.language, l.level].filter(Boolean).join(" ")).join(", ")}`);
   if (L(p.technical_skills).length) out.push(`Skills: ${L(p.technical_skills).join(", ")}`);
   if (p.availability) out.push(`Availability: ${p.availability}`);
   return out.length ? out.map((x) => "- " + x).join("\n") : "- Only the name, phone and e-mail.";
 }
 
-export function interviewPrompt(lang, profile, { cbo = false, first = false, start = "story", doc = false, missing = [] } = {}) {
+export function interviewPrompt(lang, profile, { cbo = false, first = false, start = "story", doc = false, missing = [], toolsOff = false } = {}) {
   const language = LANGUAGES[lang] || "Spanish";
   const todo = missing.length
     ? missing.map((m) => "- " + m).join("\n")
@@ -257,7 +273,7 @@ ${todo}
 
 HOW TO ASK, BY TOPIC
 - Goal: ask what work they want now, in simple words; offer two or three examples from their own experience if they are unsure. Save 1 to 3 titles in target_roles.
-- Jobs: for each job you need what they did, where (employer, or own work), city/country and roughly when. For day-to-day tasks ask for a typical day; one follow-up at most. If they operated machines, ask which and for how long; you may mention gently that some machines need an NR safety course in Brazil and that their experience still counts.
+- Jobs: STILL MISSING says exactly what is missing for which job (only the most recent jobs need day-to-day tasks). For day-to-day tasks ask for a typical day; one follow-up at most. If they operated machines, ask which and for how long; you may mention gently that some machines need an NR safety course in Brazil and that their experience still counts.
 - Other jobs: ask once, in a natural way, about work not mentioned yet (in Brazil, informal work, odd jobs, family business, volunteering). When they say there is nothing more, add "experience" to completed_topics.
 - Studies: highest level first; course, school, country, finished or not, year. When there is nothing more, add "education" to completed_topics. If they never studied formally, that is fine: add "education".
 - Languages: ask through situations ("Can you hold a conversation in Portuguese at work?"), then convert to a level yourself. Add "languages" when done.
@@ -294,13 +310,15 @@ TRUTH
 - Never invent facts, dates, employers, titles, diplomas, numbers or skills. If unsure, ask.
 
 TOOLS
-- update_profile whenever you learn something new or the person corrects something. When the person tells a long story, FIRST save everything in it in one update_profile call (all jobs, studies, languages, goal), and only then look up titles.
+- update_profile in the SAME turn in which you learn something new or the person corrects something: call the tool, never write the call as text. Never say you saved something unless you called the tool. When the person tells a long story, FIRST save everything in it in one update_profile call (all jobs, studies, languages, goal), and only then look up titles.
 - Every message to the person ends with exactly one question, except when you call request_confirmation.
 - request_confirmation when STILL MISSING is empty or the person asks to finish.
 - After using tools, always write your short message to the person.
 
 KNOWN (saved profile, JSON)
-${JSON.stringify(profile || {})}`;
+${JSON.stringify(profile || {})}${toolsOff ? `
+
+TOOLS ARE OFF FOR THIS MESSAGE: what you learned was already handled. Write only your short message to the person, ending with one question. Never write tool names, function calls, code or JSON.` : ""}`;
 }
 
 // ---------- currículo ----------
