@@ -395,7 +395,7 @@
     setStatus("");
     let spoken = "";
     try {
-      const data = await callAgent({ mode: "interview", lang: state.lang, messages: recent(), profile: state.profile });
+      const data = await callAgent({ mode: "interview", lang: state.lang, messages: recent(), profile: state.profile, doc: !!state.doc });
       if (data.profile) state.profile = data.profile;
       if (data.progress) state.progress = data.progress;
       renderPanel();
@@ -451,13 +451,14 @@
     return { type: "image/jpeg", data };
   }
 
-  // Lê o arquivo e junta ao perfil. Devolve true se encontrou algo.
+  // Lê o arquivo e junta ao perfil. Devolve a resposta do servidor (found, counts, partial).
   async function importFile(file) {
     const prepared = await prepareFile(file).catch(() => { throw new Error("too large"); });
     const data = await callAgent({ mode: "import", lang: state.lang, profile: state.profile, file: prepared });
     if (data.profile) state.profile = data.profile;
     if (data.progress) state.progress = data.progress;
-    return !!data.found;
+    if (data.found) state.doc = true;
+    return data;
   }
   const fileError = (e) => (/large|type/.test(String(e && e.message)) ? t.docTooBig : t.docError);
 
@@ -470,14 +471,15 @@
     msg.textContent = t.docReading;
     $("uploadBtn").disabled = true;
     try {
-      const ok = await importFile(file);
-      if (!ok) throw new Error("empty");
+      const data = await importFile(file);
+      if (!data.found) throw new Error("empty");
       const fill = (id, v) => { if (v && !$(id).value.trim()) { $(id).value = v; $(id).classList.add("filled"); } };
       fill("fullName", state.profile.full_name);
       fill("phone", state.profile.phone);
       fill("email", state.profile.email);
-      box.className = "upload done";
-      msg.textContent = "✓ " + t.uploadDone + " (" + file.name + ")";
+      const read = (data.counts?.experience || 0) + (data.counts?.education || 0);
+      box.className = read ? "upload done" : "upload warn";
+      msg.textContent = !read ? t.uploadThin : (data.partial ? "✓ " + t.uploadPartial : "✓ " + t.uploadDone) + " (" + file.name + ")";
     } catch (e) {
       box.className = "upload failed";
       msg.textContent = fileError(e);
@@ -493,7 +495,7 @@
     setStatus(t.docReading);
     let ok = false;
     try {
-      ok = await importFile(file);
+      ok = !!(await importFile(file)).found;
       setStatus(ok ? "" : t.docError);
     } catch (e) {
       setStatus(fileError(e));

@@ -5,7 +5,7 @@
 import {
   interviewPrompt, INTERVIEW_TOOLS, CBO_TOOLS,
   CV_PROMPT, CV_TOOL, LINKEDIN_PROMPT, LINKEDIN_TOOL, LANGUAGES,
-  IMPORT_PROMPT, IMPORT_TOOL,
+  IMPORT_PROMPT, IMPORT_WORK_TOOL, IMPORT_STUDY_TOOL,
 } from "./prompts.mjs";
 import { cboAvailable, searchOccupations, occupationProfile } from "./cbo-search.mjs";
 
@@ -19,7 +19,8 @@ const MAX_ASSISTANT_CHARS = 8000;
 const MAX_PROFILE_CHARS = 20000;
 const MAX_STEPS = 4;                     // chamadas à IA por resposta
 const TIME_BUDGET_MS = 6500;             // depois disso, a IA só escreve a resposta
-const MAX_TOKENS = { interview: 1500, cv: 4000, linkedin: 3500, import: 4000 };
+const MAX_TOKENS = { interview: 1500, cv: 4000, linkedin: 3500, importWork: 3500, importStudy: 2000 };
+const IMPORT_TIMEOUT_MS = 9000;          // o servidor encerra em 10 s: responde antes com o que tiver
 
 // Arquivo enviado pela pessoa (currículo antigo ou comprovante): só imagem ou PDF.
 export const FILE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"];
@@ -169,11 +170,12 @@ const sanitize = (content) =>
     .map((b) => (b.type === "text" ? { type: "text", text: b.text } : b.type === "tool_use" ? { type: "tool_use", id: b.id, name: b.name, input: b.input || {} } : null))
     .filter(Boolean);
 
-async function callClaude(key, payload) {
+async function callClaude(key, payload, { timeoutMs } = {}) {
   const res = await fetch(API_URL, {
     method: "POST",
     headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
     body: JSON.stringify(payload),
+    ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
@@ -228,7 +230,9 @@ export async function interviewTurn(key, body, now = () => Date.now()) {
   const tools = cboAvailable ? [...INTERVIEW_TOOLS, ...CBO_TOOLS] : INTERVIEW_TOOLS;
   const t0 = now();
   const first = messages.filter((m) => m.role === "user").length === 1 && !messages.some((m) => m.role === "assistant");
-  const fromCv = list(profile.experience).length > 0 || list(profile.education).length > 0;
+  const doc = body.doc === true;
+  const hasCv = list(profile.experience).length > 0 || list(profile.education).length > 0;
+  const start = hasCv ? "cv" : doc ? "cv_unreadable" : "story";
 
   let convo = [...messages];
   let reply = "";
@@ -242,7 +246,7 @@ export async function interviewTurn(key, body, now = () => Date.now()) {
       res = await callClaude(key, {
         model: MODEL,
         max_tokens: MAX_TOKENS.interview,
-        system: interviewPrompt(body.lang, profile, { cbo: cboAvailable, first, fromCv, missing: gapsOf(profile).map((x) => x.ask) }),
+        system: interviewPrompt(body.lang, profile, { cbo: cboAvailable, first, start, doc, missing: gapsOf(profile).map((x) => x.ask) }),
         tools,
         ...(finalStep ? { tool_choice: { type: "none" } } : {}),
         messages: convo,
@@ -278,7 +282,7 @@ export async function interviewTurn(key, body, now = () => Date.now()) {
     const plain = await callClaude(key, {
       model: MODEL,
       max_tokens: 600,
-      system: interviewPrompt(body.lang, profile, { cbo: false, first, fromCv, missing: gapsOf(profile).map((x) => x.ask) }),
+      system: interviewPrompt(body.lang, profile, { cbo: false, first, start, doc, missing: gapsOf(profile).map((x) => x.ask) }),
       messages: [...messages.slice(0, -1), { role: "user", content: last.content + "\n\n" + note }],
     });
     reply = textOf(sanitize(plain.content));
@@ -408,18 +412,23 @@ export function assembleLinkedin(ai, profile) {
   };
 }
 
-async function forcedTool(key, system, tool, profile, maxTokens, content) {
+async function forcedCall(key, system, tool, maxTokens, content, opts) {
   const data = await callClaude(key, {
     model: MODEL,
     max_tokens: maxTokens,
     system,
     tools: [tool],
     tool_choice: { type: "tool", name: tool.name },
-    messages: [{ role: "user", content: content || "Confirmed profile (JSON):\n" + JSON.stringify(forCv(profile)) }],
-  });
+    messages: [{ role: "user", content }],
+  }, opts);
   const call = (data.content || []).find((b) => b.type === "tool_use" && b.name === tool.name);
   if (!call) throw Object.assign(new Error("format error"), { status: 0 });
-  return call.input;
+  return { input: call.input || {}, stop: data.stop_reason, out: data.usage?.output_tokens };
+}
+
+async function forcedTool(key, system, tool, profile, maxTokens) {
+  const content = "Confirmed profile (JSON):\n" + JSON.stringify(forCv(profile));
+  return (await forcedCall(key, system, tool, maxTokens, content)).input;
 }
 
 export async function cvTurn(key, body) {
@@ -459,17 +468,26 @@ export async function importTurn(key, body) {
   const block = f.type === "application/pdf"
     ? { type: "document", source: { type: "base64", media_type: f.type, data: f.data } }
     : { type: "image", source: { type: "base64", media_type: f.type, data: f.data } };
-  const found = await forcedTool(key, IMPORT_PROMPT, IMPORT_TOOL, null, MAX_TOKENS.import,
-    [block, { type: "text", text: "Read this document and extract the CV facts." }]);
-  const profile = mergeImported(body.profile, found || {});
+  const content = [block, { type: "text", text: "Read this document and extract the CV facts." }];
+  const t0 = Date.now();
+  const opts = { timeoutMs: IMPORT_TIMEOUT_MS };
+  const [work, studies] = await Promise.all([
+    forcedCall(key, IMPORT_PROMPT, IMPORT_WORK_TOOL, MAX_TOKENS.importWork, content, opts).catch((error) => ({ error })),
+    forcedCall(key, IMPORT_PROMPT, IMPORT_STUDY_TOOL, MAX_TOKENS.importStudy, content, opts).catch((error) => ({ error })),
+  ]);
+  if (work.error && studies.error) throw work.error;
+  const found = { ...(studies.input || {}), ...(work.input || {}) };
+  const partial = [work, studies].some((r) => r.error || r.stop === "max_tokens");
+  const profile = mergeImported(body.profile, found);
   const before = JSON.stringify(cleanProfile(body.profile));
   const add = cleanProfile(found);
-  return {
-    profile,
-    found: JSON.stringify(profile) !== before,
-    counts: { experience: list(add.experience).length, education: list(add.education).length },
-    progress: progressOf(profile),
-  };
+  const counts = { experience: list(add.experience).length, education: list(add.education).length };
+  console.log("import", JSON.stringify({
+    ms: Date.now() - t0, type: f.type, kb: Math.round(f.data.length * 0.75 / 1024), partial, ...counts,
+    work: work.error ? String(work.error.name || work.error.message) : { stop: work.stop, out: work.out },
+    studies: studies.error ? String(studies.error.name || studies.error.message) : { stop: studies.stop, out: studies.out },
+  }));
+  return { profile, found: JSON.stringify(profile) !== before, counts, partial, progress: progressOf(profile) };
 }
 
 export default async (req) => {

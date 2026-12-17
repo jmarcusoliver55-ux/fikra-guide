@@ -83,6 +83,8 @@ button:focus-visible, input[type=checkbox]:focus-visible { outline: 3px solid va
 .upload.done .upload-btn { border: 2px solid var(--ok); }
 .upload.done .upload-status { color: var(--ok); font-weight: 650; }
 .upload.failed .upload-status { color: var(--danger); font-weight: 600; }
+.upload.warn .upload-btn { border: 2px solid #c98a00; }
+.upload.warn .upload-status { color: #7a5200; font-weight: 600; }
 @keyframes bob { 50% { transform: translateY(-4px); } }
 
 .contact-form { display: grid; gap: .85rem; margin-top: .6rem; }

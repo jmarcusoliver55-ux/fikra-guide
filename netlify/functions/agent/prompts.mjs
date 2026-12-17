@@ -124,20 +124,54 @@ export const INTERVIEW_TOOLS = [
 ];
 
 // Leitura de um currículo antigo ou comprovante de trabalho (foto ou PDF).
-export const IMPORT_TOOL = {
-  name: "import_profile",
-  description: "Return the CV facts found in the document, in the same format as the profile.",
-  input_schema: INTERVIEW_TOOLS[0].input_schema,
+// São duas leituras em paralelo (trabalho; estudos e competências), com respostas curtas:
+// assim um currículo longo cabe no tempo do servidor e não é cortado no meio.
+const PP = INTERVIEW_TOOLS[0].input_schema.properties;
+const XP = EXPERIENCE.properties;
+const COMPACT_JOB = {
+  type: "object",
+  properties: {
+    role: XP.role, employer_original: XP.employer_original, employer_latin: XP.employer_latin, self_employed: XP.self_employed,
+    city: S, state_or_region: S, country: XP.country, start: XP.start, end: XP.end,
+    activities: { type: "array", items: S, description: "At most 4 short items (up to 10 words each), most important first, in Portuguese" },
+  },
+};
+export const IMPORT_WORK_TOOL = {
+  name: "import_work",
+  description: "Return the contact details, objective and work experience found in the document.",
+  input_schema: {
+    type: "object",
+    properties: {
+      full_name: PP.full_name, city: S, state: PP.state, phone: PP.phone, email: S,
+      target_roles: { type: "array", items: S, description: "Only if the document states an objective or desired role: 1 to 3 standard Portuguese titles" },
+      experience: { type: "array", items: COMPACT_JOB, description: "Every job in the document, most recent first, at most 8" },
+    },
+    additionalProperties: false,
+  },
+};
+export const IMPORT_STUDY_TOOL = {
+  name: "import_studies",
+  description: "Return the studies, courses, languages and skills found in the document.",
+  input_schema: {
+    type: "object",
+    properties: {
+      education: PP.education,
+      courses: { ...PP.courses, description: "Short courses and certificates, at most 6, most relevant first" },
+      languages: PP.languages,
+      technical_skills: { type: "array", items: S, description: "At most 12 hard skills, tools or software written in the document, in Portuguese" },
+      driving_licence: PP.driving_licence,
+    },
+    additionalProperties: false,
+  },
 };
 
-export const IMPORT_PROMPT = `You read an old CV, a work card page or another proof of work sent by a migrant, and extract the CV facts with the import_profile tool.
+export const IMPORT_PROMPT = `You read an old CV, a LinkedIn profile export, a work card page or another proof of work sent by a migrant, and return the CV facts with the tool you are given.
 - Extract ONLY what is written in the document. Never guess, complete or invent names, dates, titles or skills.
-- Copy names of people, employers and institutions exactly as written, with their accents; only for non-Latin scripts also give a faithful Latin transliteration.
+- Copy names of employers and institutions exactly as written, with their accents; only for non-Latin scripts also give a faithful Latin transliteration.
 - Write roles, activities, skills and country names in Brazilian Portuguese, using standard CV vocabulary, without inflating anything.
+- Be brief: short items, no long descriptions, skip empty fields. Dates as written (month/year or year; "atual" for current jobs).
 - Never extract document numbers, photos, age or date of birth, nationality, marital status, religion, health or migration status, even if they appear in the document.
-- Also extract the phone, e-mail and city if written, and the objective as target_roles if the CV states one.
-- Do not fill completed_topics, career_goal or work_documents.
-- If the document has no CV information or cannot be read, call the tool with an empty object.`;
+- If the document has nothing for this tool or cannot be read, call the tool with an empty object.`;
 
 export const CBO_TOOLS = [
   {
@@ -159,21 +193,37 @@ export const CBO_TOOLS = [
 
 export const TOPICS = ["experience", "education", "courses", "languages", "skills", "licence", "documents"];
 
-// Primeira mensagem do agente: depende de a pessoa ter mandado um currículo ou não.
-function opening(fromCv) {
-  return fromCv
-    ? `YOUR FIRST MESSAGE (the person sent an old CV; what it contains is in KNOWN below)
+// Primeira mensagem do agente: depende do que veio do currículo enviado.
+function opening(kind) {
+  if (kind === "cv") return `YOUR FIRST MESSAGE (the person sent an old CV; what was read is in KNOWN)
 - Greet the person by first name. In one or two natural sentences, show that you really read their CV: mention two or three concrete things you found (for example the most recent job and where, the main study) and one genuine, specific remark about it.
-- Say that their CV is already appearing on the screen and that you only need a few more things.
+- Say that their CV is already on the screen and that you only need a few more things.
 - Then ask the first item of STILL MISSING.
-- Do NOT ask them to confirm what was read, item by item. They see everything on the screen and check it at the end.`
-    : `YOUR FIRST MESSAGE (the person has no CV)
+- Do NOT ask them to confirm what was read, item by item. They see everything on the screen and check it at the end.`;
+  if (kind === "cv_unreadable") return `YOUR FIRST MESSAGE (the person sent an old CV, but only the contact details could be read from it)
+- Greet the person by first name. Say honestly, in one sentence, that you received their CV but could only read the contact details.
+- Ask them to tell you their work story in their own words, or to send a clearer photo of each page with the clip button.`;
+  return `YOUR FIRST MESSAGE (the person has no CV)
 - Greet the person by first name. Say in one sentence that you will build the CV together just by talking, and that it will appear on the screen as you talk.
 - Then ask ONE open, warm question that invites their story, for example: "Tell me a bit about your work story: what did you do before coming to Brazil, and what are you looking for now?" Say they can answer by audio if it is easier.
 - From their story, save everything you can (jobs, places, years, studies, languages, goal) and then ask only about what is still missing.`;
 }
 
-export function interviewPrompt(lang, profile, { cbo = false, first = false, fromCv = false, missing = [] } = {}) {
+// O que já sabemos, em frases curtas: ajuda o agente a não perguntar de novo.
+function knownOf(p) {
+  const L = (v) => (Array.isArray(v) ? v.filter(Boolean) : []);
+  const out = [];
+  if (p.city) out.push(`Lives in ${[p.city, p.state].filter(Boolean).join(", ")}`);
+  if (L(p.target_roles).length) out.push(`Wants to work as: ${L(p.target_roles).join(", ")}`);
+  for (const x of L(p.experience)) out.push(`Job: ${x.role || x.role_said || "?"}${x.employer_original ? " at " + x.employer_original : ""}${x.start ? ` (${[x.start, x.end].filter(Boolean).join("–")})` : ""}`);
+  for (const x of L(p.education)) out.push(`Study: ${[x.level, x.course, x.institution_original].filter(Boolean).join(", ")}`);
+  if (L(p.languages).length) out.push(`Languages: ${L(p.languages).map((l) => [l.language, l.level].filter(Boolean).join(" ")).join(", ")}`);
+  if (L(p.technical_skills).length) out.push(`Skills: ${L(p.technical_skills).join(", ")}`);
+  if (p.availability) out.push(`Availability: ${p.availability}`);
+  return out.length ? out.map((x) => "- " + x).join("\n") : "- Only the name, phone and e-mail.";
+}
+
+export function interviewPrompt(lang, profile, { cbo = false, first = false, start = "story", doc = false, missing = [] } = {}) {
   const language = LANGUAGES[lang] || "Spanish";
   const todo = missing.length
     ? missing.map((m) => "- " + m).join("\n")
@@ -198,7 +248,10 @@ WHAT YOU ARE
 - Your name is "Fikra Guide". Never translate or change it. You are an AI, not a person; if asked, say so.
 - You help build a CV and point the person to help. No legal, immigration, medical or financial advice: never explain procedures, deadlines, fees, or which visa or protocol to ask for; suggest the partner organisation for that. You never promise a job.
 - The full name, phone and e-mail were typed by the person before the chat. Never ask for them; only update them if the person corrects them.
-${first ? "\n" + opening(fromCv) + "\n" : ""}
+${doc ? "\n- The person sent an old CV or document in this session; what could be read from it is in KNOWN. If they ask whether you received it, say yes and say what you found.\n" : ""}${first ? "\n" + opening(start) + "\n" : ""}
+ALREADY KNOWN (never ask about these again)
+${knownOf(profile || {})}
+
 STILL MISSING (computed by the system from what is saved; ask only about these, one at a time, in a natural order)
 ${todo}
 
