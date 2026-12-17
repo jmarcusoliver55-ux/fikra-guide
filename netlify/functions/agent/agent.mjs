@@ -19,7 +19,7 @@ const MAX_ASSISTANT_CHARS = 8000;
 const MAX_PROFILE_CHARS = 20000;
 const MAX_STEPS = 4;                     // chamadas à IA por resposta
 const TIME_BUDGET_MS = 6500;             // depois disso, a IA só escreve a resposta
-const MAX_TOKENS = { interview: 1500, cv: 4000, linkedin: 3500, import: 3000 };
+const MAX_TOKENS = { interview: 1500, cv: 4000, linkedin: 3500, import: 4000 };
 
 // Arquivo enviado pela pessoa (currículo antigo ou comprovante): só imagem ou PDF.
 export const FILE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"];
@@ -29,10 +29,11 @@ const PROFILE_KEYS = [
   "full_name", "city", "state", "phone", "email", "target_roles", "career_goal", "work_documents",
   "experience", "education", "courses",
   "languages", "technical_skills", "behavioral_skills", "driving_licence", "availability", "relocation",
+  "completed_topics",
 ];
 
 // O que nunca vai para o currículo nem para o LinkedIn.
-const PRIVATE_KEYS = ["work_documents", "career_goal"];
+const PRIVATE_KEYS = ["work_documents", "career_goal", "completed_topics"];
 export const forCv = (p) => {
   const out = cleanProfile(p);
   for (const k of PRIVATE_KEYS) delete out[k];
@@ -44,6 +45,69 @@ const json = (status, body) =>
     status,
     headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
   });
+
+// ---------- o que já sabemos e o que falta ----------
+// Calculado aqui, não pela IA: assim o agente pergunta só o que falta de verdade.
+const list = (v) => (Array.isArray(v) ? v.filter((x) => x !== null && x !== undefined && x !== "") : []);
+const DOCS = ["cpf", "carteira_de_trabalho_digital", "documento_para_trabalhar"];
+
+export function gapsOf(profile) {
+  const p = cleanProfile(profile);
+  const done = new Set(list(p.completed_topics));
+  const g = [];
+  if (!p.city) g.push({ topic: "contact", ask: "City and state where the person lives in Brazil" });
+  if (!list(p.target_roles).length) g.push({ topic: "goal", ask: "What work the person wants now (1 to 3 jobs or areas)" });
+
+  const jobs = list(p.experience);
+  if (!jobs.length && !done.has("experience")) {
+    g.push({ topic: "experience", ask: "Their work story: what they did, where and when (most recent first; formal or informal)" });
+  }
+  jobs.forEach((x, i) => {
+    const name = x.role || x.role_said || `job ${i + 1}`;
+    const miss = [];
+    if (!x.employer_original && !x.employer_latin && !x.self_employed) miss.push("where (employer, or own work)");
+    if (!x.city && !x.country) miss.push("city or country");
+    if (!x.start) miss.push("roughly when (start and end)");
+    if (!list(x.activities).length) miss.push("what they did day to day");
+    if (miss.length) g.push({ topic: "experience", ask: `Job "${name}": ${miss.join("; ")}` });
+  });
+  if (jobs.length && !done.has("experience")) {
+    g.push({ topic: "experience", ask: "Once: any other work not mentioned yet (in Brazil, informal, odd jobs, family business, volunteering)" });
+  }
+  if (!list(p.education).length && !done.has("education")) g.push({ topic: "education", ask: "Studies: highest level, course, school, country, finished or not" });
+
+  const langs = list(p.languages);
+  const pt = langs.some((l) => /portugu/i.test(l?.language || ""));
+  if (!done.has("languages") && (!pt || langs.length < 2)) {
+    g.push({ topic: "languages", ask: pt ? "Other languages they speak (and native language)" : "How well they speak, read and write Portuguese; and their other languages" });
+  }
+  if (!list(p.technical_skills).length && !done.has("skills")) g.push({ topic: "skills", ask: "Practical skills, tools, machines or software" });
+  if (!p.driving_licence && !done.has("licence")) g.push({ topic: "skills", ask: "Driving licence category, if any (ask once)" });
+  if (!list(p.courses).length && !done.has("courses")) g.push({ topic: "education", ask: "Short courses or certificates (ask once; fine if none)" });
+  if (!p.availability) g.push({ topic: "availability", ask: "Availability (shifts, full or part time, start date) and whether they could move to another city" });
+  const docs = p.work_documents || {};
+  if (!done.has("documents") && !DOCS.every((k) => docs[k])) g.push({ topic: "documents", ask: "Work documents check (yes/no only, one document per question)" });
+  return g;
+}
+
+// Progresso mostrado na tela, por seção do currículo.
+export const SECTIONS = ["contact", "goal", "experience", "education", "languages", "skills", "availability", "documents"];
+export function progressOf(profile) {
+  const p = cleanProfile(profile);
+  const open = new Set(gapsOf(p).map((x) => x.topic));
+  const done = {
+    contact: !!(p.full_name && p.phone && p.email && p.city),
+    goal: list(p.target_roles).length > 0,
+    experience: list(p.experience).length > 0 && !open.has("experience"),
+    education: list(p.education).length > 0 || list(p.completed_topics).includes("education"),
+    languages: !open.has("languages"),
+    skills: list(p.technical_skills).length > 0 || list(p.completed_topics).includes("skills"),
+    availability: !!p.availability,
+    documents: !open.has("documents"),
+  };
+  const n = SECTIONS.filter((k) => done[k]).length;
+  return { done, percent: Math.round((n / SECTIONS.length) * 100) };
+}
 
 // ---------- validação e limpeza ----------
 
@@ -133,7 +197,9 @@ export function runTools(content, profile) {
     used.push(block.name);
     let out;
     if (block.name === "update_profile") {
-      next = { ...next, ...cleanProfile(block.input) };
+      const add = cleanProfile(block.input);
+      if (add.completed_topics) add.completed_topics = [...new Set([...list(next.completed_topics), ...list(add.completed_topics)])];
+      next = { ...next, ...add };
       out = "Saved.";
     } else if (block.name === "request_confirmation") {
       confirm = { summary_user_language: String(block.input?.summary_user_language || "") };
@@ -161,6 +227,8 @@ export async function interviewTurn(key, body, now = () => Date.now()) {
   let profile = cleanProfile(body.profile);
   const tools = cboAvailable ? [...INTERVIEW_TOOLS, ...CBO_TOOLS] : INTERVIEW_TOOLS;
   const t0 = now();
+  const first = messages.filter((m) => m.role === "user").length === 1 && !messages.some((m) => m.role === "assistant");
+  const fromCv = list(profile.experience).length > 0 || list(profile.education).length > 0;
 
   let convo = [...messages];
   let reply = "";
@@ -174,7 +242,7 @@ export async function interviewTurn(key, body, now = () => Date.now()) {
       res = await callClaude(key, {
         model: MODEL,
         max_tokens: MAX_TOKENS.interview,
-        system: interviewPrompt(body.lang, profile, { cbo: cboAvailable }),
+        system: interviewPrompt(body.lang, profile, { cbo: cboAvailable, first, fromCv, missing: gapsOf(profile).map((x) => x.ask) }),
         tools,
         ...(finalStep ? { tool_choice: { type: "none" } } : {}),
         messages: convo,
@@ -208,13 +276,13 @@ export async function interviewTurn(key, body, now = () => Date.now()) {
     const plain = await callClaude(key, {
       model: MODEL,
       max_tokens: 600,
-      system: interviewPrompt(body.lang, profile, { cbo: false }),
+      system: interviewPrompt(body.lang, profile, { cbo: false, first, fromCv, missing: gapsOf(profile).map((x) => x.ask) }),
       messages: [...messages.slice(0, -1), { role: "user", content: last.content + "\n\n" + note }],
     });
     reply = textOf(sanitize(plain.content));
   }
 
-  return { reply, profile, confirm, tools_used: toolsUsed };
+  return { reply, profile, confirm, progress: progressOf(profile), tools_used: toolsUsed };
 }
 
 // ---------- montagem fiel do currículo ----------
@@ -390,7 +458,13 @@ export async function importTurn(key, body) {
     [block, { type: "text", text: "Read this document and extract the CV facts." }]);
   const profile = mergeImported(body.profile, found || {});
   const before = JSON.stringify(cleanProfile(body.profile));
-  return { profile, found: JSON.stringify(profile) !== before };
+  const add = cleanProfile(found);
+  return {
+    profile,
+    found: JSON.stringify(profile) !== before,
+    counts: { experience: list(add.experience).length, education: list(add.education).length },
+    progress: progressOf(profile),
+  };
 }
 
 export default async (req) => {

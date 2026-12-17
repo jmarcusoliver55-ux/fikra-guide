@@ -28,10 +28,16 @@
     set("agreeText", t.agree);
     set("consentNext", t.next);
     set("consentListen", "🔊 " + t.listen);
-    set("tipsTitle", t.tipsTitle);
-    $("tipsList").replaceChildren(...t.tips.map((p) => el("li", {}, p)));
-    set("tipsListen", "🔊 " + t.listen);
+    set("startTitle", t.startTitle);
+    set("startLead", t.startLead);
+    set("startListen", "🔊 " + t.listen);
+    set("uploadTitle", t.uploadTitle);
+    set("uploadText", t.uploadText);
     set("startBtn", t.tipsStart);
+    set("panelTitle", t.panelTitle);
+    set("panelNote", t.panelNote);
+    set("progressOpen", t.showCv);
+    $("panelClose").setAttribute("aria-label", t.close);
     set("contactTitle", t.contactTitle);
     set("nameLabel", t.nameLabel);
     set("phoneLabel", t.phoneLabel);
@@ -86,7 +92,8 @@
     $("presence").textContent = b ? t.typing : t.online;
     $("typing")?.remove();
     if (b && !state.call) {
-      $("messages").append(el("div", { class: "msg assistant typing", id: "typing" }, t.typing));
+      $("messages").append(el("div", { class: "msg assistant typing", id: "typing", "aria-label": t.typing },
+        el("i"), el("i"), el("i")));
       scrollDown();
     }
   }
@@ -390,6 +397,8 @@
     try {
       const data = await callAgent({ mode: "interview", lang: state.lang, messages: recent(), profile: state.profile });
       if (data.profile) state.profile = data.profile;
+      if (data.progress) state.progress = data.progress;
+      renderPanel();
       if (data.reply) {
         state.messages.push({ role: "assistant", content: data.reply });
         setBusy(false);
@@ -442,28 +451,146 @@
     return { type: "image/jpeg", data };
   }
 
+  // Lê o arquivo e junta ao perfil. Devolve true se encontrou algo.
+  async function importFile(file) {
+    const prepared = await prepareFile(file).catch(() => { throw new Error("too large"); });
+    const data = await callAgent({ mode: "import", lang: state.lang, profile: state.profile, file: prepared });
+    if (data.profile) state.profile = data.profile;
+    if (data.progress) state.progress = data.progress;
+    return !!data.found;
+  }
+  const fileError = (e) => (/large|type/.test(String(e && e.message)) ? t.docTooBig : t.docError);
+
+  // Na tela inicial: lê o currículo antigo e já preenche os dados de contato.
+  async function importAtStart(file) {
+    if (!file) return;
+    const box = $("uploadBox"), msg = $("uploadStatus");
+    box.className = "upload reading";
+    msg.hidden = false;
+    msg.textContent = t.docReading;
+    $("uploadBtn").disabled = true;
+    try {
+      const ok = await importFile(file);
+      if (!ok) throw new Error("empty");
+      const fill = (id, v) => { if (v && !$(id).value.trim()) { $(id).value = v; $(id).classList.add("filled"); } };
+      fill("fullName", state.profile.full_name);
+      fill("phone", state.profile.phone);
+      fill("email", state.profile.email);
+      box.className = "upload done";
+      msg.textContent = "✓ " + t.uploadDone + " (" + file.name + ")";
+    } catch (e) {
+      box.className = "upload failed";
+      msg.textContent = fileError(e);
+    } finally {
+      $("uploadBtn").disabled = false;
+    }
+  }
+
+  // Na conversa (📎): um documento a mais no meio do caminho.
   async function sendFile(file) {
     if (!file || state.busy) return;
-    let prepared;
-    try { prepared = await prepareFile(file); }
-    catch { setStatus(t.docTooBig); return; }
     setBusy(true);
     setStatus(t.docReading);
     let ok = false;
     try {
-      const data = await callAgent({ mode: "import", lang: state.lang, profile: state.profile, file: prepared });
-      if (data.profile) state.profile = data.profile;
-      ok = !!data.found;
+      ok = await importFile(file);
       setStatus(ok ? "" : t.docError);
     } catch (e) {
-      setStatus(/large|type/.test(String(e.message)) ? t.docTooBig : t.docError);
+      setStatus(fileError(e));
     } finally {
       setBusy(false);
     }
     if (ok) {
+      renderPanel();
       addBubble("user", t.docBubble + " · " + file.name);
       sendUser(t.docSent, { hidden: true });
     }
+  }
+
+  // ---------- o currículo se formando na tela ----------
+  const SECTIONS = ["contact", "goal", "experience", "education", "languages", "skills", "availability", "documents"];
+  const EDU = { fundamental: "Ensino fundamental", medio: "Ensino médio", tecnico: "Curso técnico", graduacao: "Graduação",
+    pos_graduacao: "Pós-graduação", mestrado: "Mestrado", doutorado: "Doutorado", outro: "" };
+  const STATUS_PT = { concluido: "concluído", em_andamento: "em andamento", incompleto: "incompleto" };
+  const LEVEL_PT = { nativo: "nativo", fluente: "fluente", avancado: "avançado", intermediario: "intermediário", basico: "básico" };
+  const arr = (v) => (Array.isArray(v) ? v.filter(Boolean) : []);
+  const seen = new Set();    // linhas já mostradas: as novas ganham o marca-texto
+
+  // Mesmo cálculo do servidor, para a tela não ficar vazia antes da primeira resposta.
+  function localProgress(p) {
+    const done = {
+      contact: !!(p.full_name && p.phone && p.email && p.city), goal: arr(p.target_roles).length > 0,
+      experience: arr(p.experience).length > 0, education: arr(p.education).length > 0,
+      languages: arr(p.languages).length > 0, skills: arr(p.technical_skills).length > 0,
+      availability: !!p.availability, documents: false,
+    };
+    return { done, percent: Math.round((SECTIONS.filter((k) => done[k]).length / SECTIONS.length) * 100) };
+  }
+
+  function line(tag, attrs, text) {
+    if (!text) return null;
+    const key = tag + "|" + text;
+    const span = el("span", {}, text);
+    if (!seen.has(key)) { seen.add(key); if (state.panelReady) span.classList.add("new"); }
+    return el(tag, attrs, span);
+  }
+
+  function renderPanel() {
+    const p = state.profile || {};
+    const prog = state.progress || localProgress(p);
+    state.progress = prog;
+    $("progressFill").style.width = prog.percent + "%";
+    $("progressText").textContent = t.progress.replace("{n}", prog.percent);
+    $("checklist").replaceChildren(...SECTIONS.map((k) => el("li", { class: prog.done[k] ? "done" : "" }, t.sec[k])));
+
+    const parts = [];
+    parts.push(line("p", { class: "p-name" }, p.full_name || "—"));
+    parts.push(line("p", { class: "p-head" }, arr(p.target_roles).join(" / ")));
+    parts.push(line("p", { class: "p-contact" }, [[p.city, p.state].filter(Boolean).join(" – "), p.phone, p.email].filter(Boolean).join("   |   ")));
+
+    const sec = (key, nodes) => {
+      nodes = nodes.flat().filter(Boolean);
+      const fix = el("button", { type: "button", class: "p-fix" }, t.fix);
+      fix.addEventListener("click", () => fixSection(key));
+      const title = el("h3", { class: "p-title" }, el("span", {}, t.sec[key]), nodes.length ? fix : null);
+      const body = nodes.length ? nodes : [el("p", { class: "p-pending" }), el("p", { class: "p-pending" }), el("p", { class: "p-wait" }, t.pendingNote)];
+      parts.push(el("section", { class: "p-sec", id: "sec-" + key }, title, ...body));
+    };
+
+    sec("experience", arr(p.experience).map((x) => el("div", { class: "p-item" },
+      line("strong", {}, x.role || x.role_said),
+      line("span", { class: "p-sub" }, [x.employer_latin || x.employer_original || (x.self_employed ? "Autônomo(a)" : ""), x.city, x.country].filter(Boolean).join(", ")),
+      line("span", { class: "p-when" }, [x.start, x.end].filter(Boolean).join(" – ")),
+      arr(x.activities).length ? el("ul", {}, ...arr(x.activities).map((a) => line("li", {}, a))) : null)));
+    sec("education", arr(p.education).map((x) => el("div", { class: "p-item" },
+      line("strong", {}, [EDU[x.level], x.course].filter(Boolean).join(" — ")),
+      line("span", { class: "p-sub" }, [x.institution_latin || x.institution_original, x.country].filter(Boolean).join(", ")),
+      line("span", { class: "p-when" }, [STATUS_PT[x.status], x.year].filter(Boolean).join(", ")))),
+      arr(p.courses).map((c) => line("p", { class: "p-item" }, [c.name, c.institution, c.year].filter(Boolean).join(" — "))));
+    sec("languages", arr(p.languages).map((l) => line("p", { class: "p-item" }, [l.language, LEVEL_PT[l.level] || l.level].filter(Boolean).join(": "))));
+    sec("skills", [
+      arr(p.technical_skills).length ? line("p", { class: "p-item" }, arr(p.technical_skills).join(", ")) : null,
+      arr(p.behavioral_skills).length ? line("p", { class: "p-item" }, arr(p.behavioral_skills).join(", ")) : null,
+      line("p", { class: "p-item" }, p.driving_licence)]);
+    sec("availability", [line("p", { class: "p-item" }, p.availability), line("p", { class: "p-item" }, p.relocation)]);
+
+    $("paper").replaceChildren(...parts.filter(Boolean));
+    state.panelReady = true;
+  }
+
+  function openPanel(open) {
+    $("cvPanel").classList.toggle("open", open);
+    $("progressBtn").setAttribute("aria-expanded", String(open));
+    if (open) $("panelClose").focus();
+  }
+
+  function fixSection(key) {
+    openPanel(false);
+    $("confirmCard").hidden = true;
+    updateControls();
+    $("input").value = t.fixPrefix.replace("{s}", t.sec[key]);
+    renderComposer();
+    $("input").focus();
   }
 
   function showConfirm(summary) {
@@ -631,7 +758,7 @@
 
   // ---------- eventos ----------
   $("langButtons").replaceChildren(...Object.entries(window.I18N).map(([code, s]) => {
-    const b = el("button", { type: "button", lang: s.speech, dir: s.dir }, s.name);
+    const b = el("button", { type: "button", lang: s.speech, dir: s.dir }, el("strong", {}, s.name), el("span", {}, s.langCta));
     b.addEventListener("click", () => { applyLanguage(code); show("consent"); });
     return b;
   }));
@@ -639,8 +766,15 @@
 
   $("consentListen").addEventListener("click", () => speak([t.consentTitle + ".", ...t.consent, t.agree].join(" ")));
   $("agreeBox").addEventListener("change", (e) => ($("consentNext").disabled = !e.target.checked));
-  $("consentNext").addEventListener("click", () => { stopSpeaking(); show("tips"); });
-  $("tipsListen").addEventListener("click", () => speak([t.tipsTitle + ".", ...t.tips].join(" ")));
+  $("consentNext").addEventListener("click", () => { stopSpeaking(); show("start"); });
+  $("startListen").addEventListener("click", () => speak([t.startTitle + ".", t.startLead, t.uploadTitle + ".", t.uploadText].join(" ")));
+  $("uploadBtn").addEventListener("click", () => $("startFile").click());
+  $("startFile").addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    importAtStart(file);
+  });
+  for (const id of ["fullName", "phone", "email"]) $(id).addEventListener("input", () => $(id).classList.remove("filled"));
   // Nome, telefone e e-mail vêm de um formulário antes da conversa:
   // o agente não precisa perguntar e o currículo sai com os dados digitados pela pessoa.
   function readContact() {
@@ -664,10 +798,12 @@
       return;
     }
     state.profile = { ...state.profile, ...c.profile };
+    state.progress = null;
     stopSpeaking();
     show("chat");
     $("callBtn").hidden = !SR;
     renderComposer();
+    renderPanel();
     sendUser(t.starter, { hidden: true });
   });
   $("composer").addEventListener("submit", (e) => {
@@ -718,6 +854,9 @@
   $("liBtn").addEventListener("click", openLinkedin);
   $("liBack").addEventListener("click", () => show("cv"));
   $("deleteAll").addEventListener("click", deleteAll);
+  $("progressBtn").addEventListener("click", () => openPanel(!$("cvPanel").classList.contains("open")));
+  $("panelClose").addEventListener("click", () => { openPanel(false); $("progressBtn").focus(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("cvPanel").classList.contains("open")) openPanel(false); });
   $("deleteAll2").addEventListener("click", deleteAll);
 
   window.__fikra = { joinSpelled, forSpeech, state }; // usado nos testes
