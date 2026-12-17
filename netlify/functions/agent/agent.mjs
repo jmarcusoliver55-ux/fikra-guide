@@ -263,7 +263,9 @@ export async function interviewTurn(key, body, now = () => Date.now()) {
     toolsUsed.push(...ran.used);
 
     const lookedUp = ran.used.some((n) => n === "search_occupations" || n === "get_occupation_profile");
-    if (text && !lookedUp) break; // já salvou e já escreveu: pronto
+    // já salvou e já escreveu uma mensagem que termina em pergunta (ou mostrou o resumo): pronto.
+    // Sem pergunta, a conversa travaria: deixa a IA escrever a mensagem completa.
+    if (text && !lookedUp && (ran.confirm || confirm || /[?？؟]/.test(text))) break;
     convo = [...convo, { role: "assistant", content }, { role: "user", content: ran.results }];
   }
 
