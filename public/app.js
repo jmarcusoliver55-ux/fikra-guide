@@ -514,6 +514,8 @@
   const STATUS_PT = { concluido: "concluído", em_andamento: "em andamento", incompleto: "incompleto" };
   const LEVEL_PT = { nativo: "nativo", fluente: "fluente", avancado: "avançado", intermediario: "intermediário", basico: "básico" };
   const arr = (v) => (Array.isArray(v) ? v.filter(Boolean) : []);
+  const LATIN = /^[\u0000-\u024F\u1E00-\u1EFF\s.,&'’()\-\/0-9]*$/;
+  const latinName = (orig, lat) => (orig && LATIN.test(orig) ? orig : lat || orig || "");
   const seen = new Set();    // linhas já mostradas: as novas ganham o marca-texto
 
   // Mesmo cálculo do servidor, para a tela não ficar vazia antes da primeira resposta.
@@ -559,12 +561,12 @@
 
     sec("experience", arr(p.experience).map((x) => el("div", { class: "p-item" },
       line("strong", {}, x.role || x.role_said),
-      line("span", { class: "p-sub" }, [x.employer_latin || x.employer_original || (x.self_employed ? "Autônomo(a)" : ""), x.city, x.country].filter(Boolean).join(", ")),
+      line("span", { class: "p-sub" }, [latinName(x.employer_original, x.employer_latin) || (x.self_employed ? "Autônomo(a)" : ""), x.city, x.country].filter(Boolean).join(", ")),
       line("span", { class: "p-when" }, [x.start, x.end].filter(Boolean).join(" – ")),
       arr(x.activities).length ? el("ul", {}, ...arr(x.activities).map((a) => line("li", {}, a))) : null)));
     sec("education", arr(p.education).map((x) => el("div", { class: "p-item" },
       line("strong", {}, [EDU[x.level], x.course].filter(Boolean).join(" — ")),
-      line("span", { class: "p-sub" }, [x.institution_latin || x.institution_original, x.country].filter(Boolean).join(", ")),
+      line("span", { class: "p-sub" }, [latinName(x.institution_original, x.institution_latin), x.country].filter(Boolean).join(", ")),
       line("span", { class: "p-when" }, [STATUS_PT[x.status], x.year].filter(Boolean).join(", ")))),
       arr(p.courses).map((c) => line("p", { class: "p-item" }, [c.name, c.institution, c.year].filter(Boolean).join(" — "))));
     sec("languages", arr(p.languages).map((l) => line("p", { class: "p-item" }, [l.language, LEVEL_PT[l.level] || l.level].filter(Boolean).join(": "))));

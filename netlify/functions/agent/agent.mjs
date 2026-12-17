@@ -65,7 +65,7 @@ export function gapsOf(profile) {
   jobs.forEach((x, i) => {
     const name = x.role || x.role_said || `job ${i + 1}`;
     const miss = [];
-    if (!x.employer_original && !x.employer_latin && !x.self_employed) miss.push("where (employer, or own work)");
+    if (!x.employer_original && !x.employer_latin && !x.self_employed && !x.employer_unknown) miss.push("where (employer, or own work; if they don't know, set employer_unknown)");
     if (!x.city && !x.country) miss.push("city or country");
     if (!x.start) miss.push("roughly when (start and end)");
     if (!list(x.activities).length) miss.push("what they did day to day");
@@ -300,8 +300,11 @@ const period = (start, end, lang) => {
   const e = /^(atual|atualmente|hoje|presente|current|present)$/i.test(String(end || "").trim()) ? PRESENT[lang] : end;
   return [start, e].filter(Boolean).join(" – ");
 };
-const employerOf = (x, lang) => (x?.self_employed && !x?.employer_latin && !x?.employer_original ? SELF[lang] : x?.employer_latin || x?.employer_original || "");
-const institutionOf = (x) => x?.institution_latin || x?.institution_original || "";
+// Nome em alfabeto latino: o original, se já for latino (com acentos); senão a transliteração.
+const LATIN = /^[\u0000-\u024F\u1E00-\u1EFF\s.,&'’()\-\/0-9]*$/;
+const latinName = (orig, lat) => (orig && LATIN.test(orig) ? orig : lat || orig || "");
+const employerOf = (x, lang) => (x?.self_employed && !x?.employer_latin && !x?.employer_original ? SELF[lang] : latinName(x?.employer_original, x?.employer_latin));
+const institutionOf = (x) => latinName(x?.institution_original, x?.institution_latin);
 
 export function assembleCv(ai, profile) {
   const p = cleanProfile(profile);

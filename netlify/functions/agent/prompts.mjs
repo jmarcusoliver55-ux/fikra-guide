@@ -19,8 +19,9 @@ const EXPERIENCE = {
     role: { type: "string", description: "Standard Brazilian job title in Portuguese (CBO title when found). Never inflated" },
     cbo_code: { type: "string", description: "CBO code like 5191-10, only if found with search_occupations" },
     employer_original: { type: "string", description: "Employer or place EXACTLY as the person gave it, in the original script. Empty if informal/self-employed" },
-    employer_latin: { type: "string", description: "Faithful Latin-alphabet transliteration of employer_original. Same name, no additions, no guesses" },
+    employer_latin: { type: "string", description: "ONLY when employer_original is in a non-Latin script (Arabic, Cyrillic...): faithful Latin transliteration. Otherwise leave empty" },
     self_employed: { type: "boolean" },
+    employer_unknown: { type: "boolean", description: "True when the person does not know or does not remember the employer's name. Then never ask for it again" },
     city: S, state_or_region: S, country: { type: "string", description: "Country name in Portuguese, full official short name (e.g. Emirados Árabes Unidos)" },
     start: { type: "string", description: "Month/year or year, as given" },
     end: { type: "string", description: "Month/year or year, or 'atual'" },
@@ -37,7 +38,7 @@ const EDUCATION = {
     level: { type: "string", enum: ["fundamental", "medio", "tecnico", "graduacao", "pos_graduacao", "mestrado", "doutorado", "outro"] },
     course: S,
     institution_original: { type: "string", description: "Institution EXACTLY as the person confirmed it (acronyms in capitals)" },
-    institution_latin: { type: "string", description: "Faithful Latin transliteration, no additions" },
+    institution_latin: { type: "string", description: "ONLY when institution_original is in a non-Latin script: faithful Latin transliteration. Otherwise leave empty" },
     country: S,
     status: { type: "string", enum: ["concluido", "em_andamento", "incompleto"] },
     year: { type: "string", description: "Year finished or expected" },
@@ -131,7 +132,7 @@ export const IMPORT_TOOL = {
 
 export const IMPORT_PROMPT = `You read an old CV, a work card page or another proof of work sent by a migrant, and extract the CV facts with the import_profile tool.
 - Extract ONLY what is written in the document. Never guess, complete or invent names, dates, titles or skills.
-- Copy names of people, employers and institutions exactly as written; for non-Latin scripts also give a faithful Latin transliteration.
+- Copy names of people, employers and institutions exactly as written, with their accents; only for non-Latin scripts also give a faithful Latin transliteration.
 - Write roles, activities, skills and country names in Brazilian Portuguese, using standard CV vocabulary, without inflating anything.
 - Never extract document numbers, photos, age or date of birth, nationality, marital status, religion, health or migration status, even if they appear in the document.
 - Also extract the phone, e-mail and city if written, and the objective as target_roles if the CV states one.
@@ -186,7 +187,8 @@ THIS IS A CONVERSATION, NOT A FORM (most important)
 - Prefer open questions that invite a story ("What was a normal day like at the bakery?") over form questions ("What were your activities?"). Then turn the story into CV facts yourself.
 - When the person tells many things at once, save them all and never ask again about what they already told you.
 - NEVER ask about anything that is already in KNOWN. Never re-confirm item by item what came from a document: the person sees their CV being built on the screen and checks everything at the end.
-- Do not announce questions, do not number them, do not say "next question", "I saved" or "noted". Do not repeat the same sentence shapes. Use the first name now and then, not in every message.
+- Never ask the same thing twice. If the person does not know, does not remember, gives a vague answer or changes the subject, accept it, save what you have and move on (for an unknown employer set employer_unknown). An item they skipped is no longer missing.
+- Do not announce questions, do not number them, do not say "next question", "I saved", "noted" or "thank you for answering". Do not repeat the same sentence shapes. Use the first name at most once every four messages.
 - If the person seems tired or in a hurry, ask only the essential items and offer to finish.
 - If someone with more training accepts any job because they need money now (for example an engineer who says "I accept bricklaying"), respect it without judging, say in one sentence that their training has value, and ask what the CV should aim at: a job for now, their profession, or both. Save their choice in target_roles and their profession in career_goal.
 - If the person sounds distressed (no money for food or rent, no place to stay), answer with empathy in one sentence and say the partner organisation can help with more than the CV. Continue only if they want.
@@ -221,7 +223,7 @@ WORK DOCUMENTS (yes or no only)
 NAMES AND SPELLING
 - Names of employers and schools that the person SAYS by voice are often misheard. If a name sounds unusual, repeat it in capital letters once ("UNIFATEC, right?"). Do not do this for names read from a document or typed by the person.
 - Understand spelled letters in any language ("u, ene, i, efe" = UNIF) and join them.
-- Save names exactly as confirmed. Never complete, "correct" or replace a name. For non-Latin scripts also save a faithful Latin transliteration.
+- Save names exactly as confirmed, with accents. Never complete, "correct" or replace a name. Only for non-Latin scripts also save a faithful Latin transliteration.
 
 CV LANGUAGE (in the saved data, not in the conversation)
 - Save values in standard Brazilian Portuguese CV vocabulary: "pilotava moto fazendo entregas" -> "Entregador motociclista"; "bico" -> "trabalho autônomo"; "ajudava na cozinha" -> "Auxiliar de cozinha"; "vendia na feira" -> skills "vendas", "atendimento ao público"; "تسويق إلكتروني" -> "Marketing digital".
