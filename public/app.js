@@ -32,6 +32,10 @@
     $("tipsList").replaceChildren(...t.tips.map((p) => el("li", {}, p)));
     set("tipsListen", "🔊 " + t.listen);
     set("startBtn", t.tipsStart);
+    set("contactTitle", t.contactTitle);
+    set("nameLabel", t.nameLabel);
+    set("phoneLabel", t.phoneLabel);
+    set("emailLabel", t.emailLabel);
     set("presence", t.online);
     $("input").placeholder = t.placeholder;
     $("sendBtn").setAttribute("aria-label", t.send);
@@ -637,7 +641,29 @@
   $("agreeBox").addEventListener("change", (e) => ($("consentNext").disabled = !e.target.checked));
   $("consentNext").addEventListener("click", () => { stopSpeaking(); show("tips"); });
   $("tipsListen").addEventListener("click", () => speak([t.tipsTitle + ".", ...t.tips].join(" ")));
-  $("startBtn").addEventListener("click", () => {
+  // Nome, telefone e e-mail vêm de um formulário antes da conversa:
+  // o agente não precisa perguntar e o currículo sai com os dados digitados pela pessoa.
+  function readContact() {
+    const name = $("fullName").value.replace(/\s+/g, " ").trim();
+    const phone = $("phone").value.trim();
+    const email = $("email").value.trim();
+    const digits = phone.replace(/\D/g, "");
+    if (name.split(" ").filter((w) => w.length > 1).length < 2) return { error: t.nameError, field: "fullName" };
+    if (digits.length < 8 || digits.length > 15 || /[^\d\s()+.-]/.test(phone)) return { error: t.phoneError, field: "phone" };
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return { error: t.emailError, field: "email" };
+    return { profile: { full_name: name, phone, email } };
+  }
+
+  $("contactForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const c = readContact();
+    $("contactError").hidden = !c.error;
+    if (c.error) {
+      $("contactError").textContent = c.error;
+      $(c.field).focus();
+      return;
+    }
+    state.profile = { ...state.profile, ...c.profile };
     stopSpeaking();
     show("chat");
     $("callBtn").hidden = !SR;

@@ -35,7 +35,17 @@
     <h1 id="tipsTitle"></h1>
     <ol id="tipsList" class="tips"></ol>
     <button type="button" id="tipsListen" class="secondary"></button>
-    <button type="button" id="startBtn" class="primary"></button>
+    <form id="contactForm" class="contact" novalidate>
+      <h2 id="contactTitle"></h2>
+      <label><span id="nameLabel"></span>
+        <input type="text" id="fullName" autocomplete="name" maxlength="120" required></label>
+      <label><span id="phoneLabel"></span>
+        <input type="tel" id="phone" autocomplete="tel" inputmode="tel" maxlength="30" placeholder="+55 11 91234-5678" required></label>
+      <label><span id="emailLabel"></span>
+        <input type="email" id="email" autocomplete="email" inputmode="email" maxlength="120" placeholder="nome@email.com"></label>
+      <p id="contactError" class="form-error" role="alert" hidden></p>
+      <button type="submit" id="startBtn" class="primary"></button>
+    </form>
   </section>
 
   <!-- 4. Conversa (estilo WhatsApp) -->

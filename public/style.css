@@ -37,6 +37,12 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .consent, .tips { padding-inline-start: 1.2rem; line-height: 1.55; display: grid; gap: .5rem; margin: 0; }
 .agree { display: flex; gap: .6rem; align-items: flex-start; font-weight: 600; }
 .agree input { width: 1.3rem; height: 1.3rem; margin-top: .15rem; }
+.contact { display: grid; gap: .8rem; margin-top: .4rem; }
+.contact h2 { font-size: 1.1rem; margin: 0; }
+.contact label { display: grid; gap: .3rem; font-weight: 600; }
+.contact input { font: inherit; font-weight: 400; padding: .7rem .8rem; border: 1px solid #c9c9c9; border-radius: 10px; background: #fff; }
+.contact input:focus { outline: 2px solid var(--accent, #128c7e); outline-offset: 1px; }
+.form-error { color: var(--danger); margin: 0; font-weight: 600; }
 
 /* conversa */
 .chat { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg-chat); }
