@@ -5,6 +5,7 @@
 import {
   interviewPrompt, INTERVIEW_TOOLS, CBO_TOOLS,
   CV_PROMPT, CV_TOOL, LINKEDIN_PROMPT, LINKEDIN_TOOL, LANGUAGES,
+  IMPORT_PROMPT, IMPORT_TOOL,
 } from "./prompts.mjs";
 import { cboAvailable, searchOccupations, occupationProfile } from "./cbo-search.mjs";
 
@@ -18,12 +19,25 @@ const MAX_ASSISTANT_CHARS = 8000;
 const MAX_PROFILE_CHARS = 20000;
 const MAX_STEPS = 4;                     // chamadas à IA por resposta
 const TIME_BUDGET_MS = 6500;             // depois disso, a IA só escreve a resposta
-const MAX_TOKENS = { interview: 1500, cv: 4000, linkedin: 3500 };
+const MAX_TOKENS = { interview: 1500, cv: 4000, linkedin: 3500, import: 3000 };
+
+// Arquivo enviado pela pessoa (currículo antigo ou comprovante): só imagem ou PDF.
+export const FILE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"];
+export const MAX_FILE_BYTES = 4 * 1024 * 1024;
 
 const PROFILE_KEYS = [
-  "full_name", "city", "state", "phone", "email", "target_roles", "experience", "education", "courses",
+  "full_name", "city", "state", "phone", "email", "target_roles", "career_goal", "work_documents",
+  "experience", "education", "courses",
   "languages", "technical_skills", "behavioral_skills", "driving_licence", "availability", "relocation",
 ];
+
+// O que nunca vai para o currículo nem para o LinkedIn.
+const PRIVATE_KEYS = ["work_documents", "career_goal"];
+export const forCv = (p) => {
+  const out = cleanProfile(p);
+  for (const k of PRIVATE_KEYS) delete out[k];
+  return out;
+};
 
 const json = (status, body) =>
   new Response(JSON.stringify(body), {
@@ -59,7 +73,7 @@ export function cleanProfile(p) {
 export function validate(body) {
   if (!body || typeof body !== "object") return "invalid body";
   const { mode, lang } = body;
-  if (!["interview", "cv", "linkedin"].includes(mode)) return "invalid mode";
+  if (!["interview", "cv", "linkedin", "import"].includes(mode)) return "invalid mode";
   if (!Object.hasOwn(LANGUAGES, lang)) return "invalid language";
   if (JSON.stringify(body.profile || {}).length > MAX_PROFILE_CHARS) return "profile too large";
 
@@ -69,6 +83,12 @@ export function validate(body) {
     const last = body.messages[body.messages.length - 1];
     if (!last || last.role !== "user" || typeof last.content !== "string" || !last.content.trim()) return "last message must be from user";
     if (last.content.length > MAX_USER_CHARS) return "message too long";
+  } else if (mode === "import") {
+    const f = body.file;
+    if (!f || typeof f !== "object") return "file required";
+    if (!FILE_TYPES.includes(f.type)) return "file type not accepted";
+    if (typeof f.data !== "string" || !f.data || !/^[A-Za-z0-9+/=]+$/.test(f.data)) return "invalid file";
+    if (Math.floor(f.data.length * 3 / 4) > MAX_FILE_BYTES) return "file too large";
   } else if (!body.profile || typeof body.profile !== "object") {
     return "profile required";
   }
@@ -315,14 +335,14 @@ export function assembleLinkedin(ai, profile) {
   };
 }
 
-async function forcedTool(key, system, tool, profile, maxTokens) {
+async function forcedTool(key, system, tool, profile, maxTokens, content) {
   const data = await callClaude(key, {
     model: MODEL,
     max_tokens: maxTokens,
     system,
     tools: [tool],
     tool_choice: { type: "tool", name: tool.name },
-    messages: [{ role: "user", content: "Confirmed profile (JSON):\n" + JSON.stringify(cleanProfile(profile)) }],
+    messages: [{ role: "user", content: content || "Confirmed profile (JSON):\n" + JSON.stringify(forCv(profile)) }],
   });
   const call = (data.content || []).find((b) => b.type === "tool_use" && b.name === tool.name);
   if (!call) throw Object.assign(new Error("format error"), { status: 0 });
@@ -332,12 +352,45 @@ async function forcedTool(key, system, tool, profile, maxTokens) {
 export async function cvTurn(key, body) {
   const ai = await forcedTool(key, CV_PROMPT, CV_TOOL, body.profile, MAX_TOKENS.cv);
   if (!ai?.pt || !ai?.en) throw Object.assign(new Error("cv format error"), { status: 0 });
-  return { cv: assembleCv(ai, body.profile) };
+  return { cv: assembleCv(ai, forCv(body.profile)) };
 }
 
 export async function linkedinTurn(key, body) {
   const ai = await forcedTool(key, LINKEDIN_PROMPT, LINKEDIN_TOOL, body.profile, MAX_TOKENS.linkedin);
-  return { linkedin: assembleLinkedin(ai, body.profile) };
+  return { linkedin: assembleLinkedin(ai, forCv(body.profile)) };
+}
+
+// ---------- currículo antigo ou comprovante de trabalho ----------
+// Junta o que foi lido do documento ao perfil. O que a pessoa já disse vale mais;
+// listas são somadas sem repetir. Documentos e objetivo nunca vêm do arquivo.
+export function mergeImported(profile, found) {
+  const base = cleanProfile(profile);
+  const add = cleanProfile(found);
+  for (const k of PRIVATE_KEYS) delete add[k];
+  const out = { ...base };
+  for (const [k, v] of Object.entries(add)) {
+    if (Array.isArray(v)) {
+      const cur = Array.isArray(out[k]) ? out[k] : [];
+      const seen = new Set(cur.map((x) => JSON.stringify(x)));
+      out[k] = [...cur, ...v.filter((x) => x !== "" && !seen.has(JSON.stringify(x)))];
+      if (!out[k].length) delete out[k];
+    } else if (v !== "" && (out[k] === undefined || out[k] === "")) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export async function importTurn(key, body) {
+  const f = body.file;
+  const block = f.type === "application/pdf"
+    ? { type: "document", source: { type: "base64", media_type: f.type, data: f.data } }
+    : { type: "image", source: { type: "base64", media_type: f.type, data: f.data } };
+  const found = await forcedTool(key, IMPORT_PROMPT, IMPORT_TOOL, null, MAX_TOKENS.import,
+    [block, { type: "text", text: "Read this document and extract the CV facts." }]);
+  const profile = mergeImported(body.profile, found || {});
+  const before = JSON.stringify(cleanProfile(body.profile));
+  return { profile, found: JSON.stringify(profile) !== before };
 }
 
 export default async (req) => {
@@ -360,7 +413,7 @@ export default async (req) => {
   }
 
   try {
-    const run = { interview: interviewTurn, cv: cvTurn, linkedin: linkedinTurn }[body.mode];
+    const run = { interview: interviewTurn, cv: cvTurn, linkedin: linkedinTurn, import: importTurn }[body.mode];
     return json(200, await run(key, body));
   } catch (e) {
     return json(502, { error: e.message || "ai error", status: e.status });

@@ -36,6 +36,8 @@
     $("input").placeholder = t.placeholder;
     $("sendBtn").setAttribute("aria-label", t.send);
     $("micBtn").setAttribute("aria-label", t.mic);
+    $("attachBtn").setAttribute("aria-label", t.attach);
+    $("attachBtn").title = t.attach;
     $("callBtn").setAttribute("aria-label", t.call);
     $("callBtn").title = t.call;
     $("deleteAll").setAttribute("aria-label", t.deleteAll);
@@ -76,7 +78,7 @@
 
   function setBusy(b) {
     state.busy = b;
-    for (const id of ["sendBtn", "yesBtn", "finishBtn", "limitFinish", "micBtn"]) $(id).disabled = b;
+    for (const id of ["sendBtn", "yesBtn", "finishBtn", "limitFinish", "micBtn", "attachBtn"]) $(id).disabled = b;
     $("presence").textContent = b ? t.typing : t.online;
     $("typing")?.remove();
     if (b && !state.call) {
@@ -234,6 +236,7 @@
     $("sendBtn").hidden = !hasText || recording;
     $("recBar").hidden = !recording;
     $("input").hidden = recording;
+    $("attachBtn").hidden = recording;
   }
 
   function startNote() {
@@ -403,6 +406,60 @@
       updateControls();
     }
     if (state.call) callSay(spoken);
+  }
+
+  // ---------- currículo antigo ou comprovante (foto ou PDF) ----------
+  const MAX_FILE = 4 * 1024 * 1024;
+
+  const readAsDataUrl = (file) => new Promise((ok, fail) => {
+    const r = new FileReader();
+    r.onload = () => ok(r.result);
+    r.onerror = fail;
+    r.readAsDataURL(file);
+  });
+
+  // Fotos são reduzidas no próprio aparelho (até 1600 px, JPEG): enviam rápido e
+  // continuam legíveis. PDF vai como está, até 4 MB.
+  async function prepareFile(file) {
+    if (file.type === "application/pdf") {
+      if (file.size > MAX_FILE) throw new Error("too large");
+      return { type: file.type, data: (await readAsDataUrl(file)).split(",")[1] };
+    }
+    if (!/^image\//.test(file.type)) throw new Error("type");
+    const url = await readAsDataUrl(file);
+    const img = await new Promise((ok, fail) => { const i = new Image(); i.onload = () => ok(i); i.onerror = fail; i.src = url; });
+    const scale = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.naturalWidth * scale);
+    c.height = Math.round(img.naturalHeight * scale);
+    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    const data = c.toDataURL("image/jpeg", 0.85).split(",")[1];
+    if (data.length * 3 / 4 > MAX_FILE) throw new Error("too large");
+    return { type: "image/jpeg", data };
+  }
+
+  async function sendFile(file) {
+    if (!file || state.busy) return;
+    let prepared;
+    try { prepared = await prepareFile(file); }
+    catch { setStatus(t.docTooBig); return; }
+    setBusy(true);
+    setStatus(t.docReading);
+    let ok = false;
+    try {
+      const data = await callAgent({ mode: "import", lang: state.lang, profile: state.profile, file: prepared });
+      if (data.profile) state.profile = data.profile;
+      ok = !!data.found;
+      setStatus(ok ? "" : t.docError);
+    } catch (e) {
+      setStatus(/large|type/.test(String(e.message)) ? t.docTooBig : t.docError);
+    } finally {
+      setBusy(false);
+    }
+    if (ok) {
+      addBubble("user", t.docBubble + " · " + file.name);
+      sendUser(t.docSent, { hidden: true });
+    }
   }
 
   function showConfirm(summary) {
@@ -605,6 +662,12 @@
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("composer").requestSubmit(); }
   });
   $("micBtn").addEventListener("click", () => (note ? sendNote() : startNote()));
+  $("attachBtn").addEventListener("click", () => $("fileInput").click());
+  $("fileInput").addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    sendFile(file);
+  });
   $("recSend").addEventListener("click", sendNote);
   $("recCancel").addEventListener("click", cancelNote);
   $("callBtn").addEventListener("click", startCall);

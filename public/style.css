@@ -62,6 +62,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .composer textarea { flex: 1; resize: none; border: 0; border-radius: 22px; padding: .7rem 1rem; font: inherit; max-height: 8rem; background: #fff; box-shadow: 0 1px .5px rgba(0,0,0,.13); }
 .round { width: 48px; height: 48px; padding: 0; border-radius: 50%; background: var(--green); color: #fff; font-size: 1.25rem; flex: none; }
 .round.on { background: var(--danger); }
+.round.attach { background: #fff; color: #444; box-shadow: 0 1px .5px rgba(0,0,0,.13); }
 .recbar { display: flex; align-items: center; gap: .5rem; background: #fff; border-radius: 22px; padding: .4rem .5rem .4rem .9rem; }
 .recbar .preview { flex: 1; color: var(--muted); font-size: .95rem; unicode-bidi: plaintext; }
 .recbar button { padding: .45rem .8rem; }

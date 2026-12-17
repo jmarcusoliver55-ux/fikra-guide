@@ -82,6 +82,8 @@
       </div>
 
       <form id="composer" class="composer">
+        <input type="file" id="fileInput" accept="image/jpeg,image/png,image/webp,image/gif,image/heic,application/pdf" hidden>
+        <button type="button" id="attachBtn" class="round attach" aria-label="attach">📎</button>
         <textarea id="input" rows="1" maxlength="3500"></textarea>
         <button type="button" id="micBtn" class="round" aria-label="mic">🎤</button>
         <button type="submit" id="sendBtn" class="round" aria-label="send" hidden>➤</button>
